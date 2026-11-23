@@ -4,6 +4,7 @@ import pandas as pd
 import json
 import re
 import io as _io
+import os
 import uuid
 import hashlib
 # Streamlit may rerun this script while retaining imported modules in
@@ -36,19 +37,34 @@ autocomplete_component = components.declare_component(
 st.set_page_config(page_title="Inventory & SKU Manager", page_icon="📦", layout="wide")
 
 @st.cache_resource(show_spinner=False)
-def _initialize_database_once():
+def _initialize_database_once(selected_backend):
     # Streamlit reruns this module after every widget interaction. Schema setup
     # issues many remote MySQL requests, so initialize once per server process.
     init_db()
     return True
 
-_initialize_database_once()
+_selected_backend = _db_module._backend()
+_initialize_database_once(_selected_backend)
+
+# Make the selected storage visible so local runs can be distinguished from
+# the hosted MySQL deployment at a glance.
+if _db_module._backend() == "sqlite":
+    _sqlite_path = Path(os.environ.get("SQLITE_PATH", "inventory.db")).resolve()
+    st.sidebar.caption(f"Database: Local SQLite · `{_sqlite_path}`")
+elif _selected_backend == "mongodb":
+    try:
+        _mongo_database_name = st.secrets.get("mongodb", {}).get("database", "")
+    except Exception:
+        _mongo_database_name = os.environ.get("MONGODB_DATABASE", "MongoDB")
+    st.sidebar.caption(f"Database: MongoDB · `{_mongo_database_name or 'configured'}`")
+else:
+    st.sidebar.caption("Database: AWS MySQL")
 
 # ── Auto-seed admin from Streamlit secrets (Cloud deployment) ─────────────
 # Set [admin] username and password in the Streamlit Cloud secrets manager.
 # On a fresh DB the admin is created automatically; no setup_admin.py needed.
 @st.cache_resource(show_spinner=False)
-def _seed_admin_once():
+def _seed_admin_once(selected_backend):
     try:
         sec = st.secrets.get("admin", {})
         username, password = sec.get("username", ""), sec.get("password", "")
@@ -59,7 +75,7 @@ def _seed_admin_once():
         pass  # secrets not configured or admin already exists — ignore silently
     return True
 
-_seed_admin_once()
+_seed_admin_once(_selected_backend)
 
 # ── ScraperAPI key (needed on Streamlit Cloud to bypass Amazon IP blocks) ─────
 # Add SCRAPERAPI_KEY = "your_key" to Streamlit Cloud secrets.
@@ -948,7 +964,18 @@ elif page == "Inventory":
                     "packed_height":  first.get("packed_height"),
                     "source_url":     _s(first.get("source_url")),
                 })
-            prod_df = pd.DataFrame(prod_groups)
+            # Preserve the product table schema when filters match no rows.
+            # Without explicit columns, DataFrame([]) has no product_id and
+            # pagination crashes while reading page_slice["product_id"].
+            prod_df = pd.DataFrame(prod_groups, columns=[
+                "product_id", "item_name", "model_name", "brand", "category",
+                "sub_category", "capacity", "capacity_unit", "variants", "total_qty",
+                "Shopify Status", "created_date", "cover_image", "image_count",
+                "description", "about", "whats_in_box", "specs", "amazon_asin",
+                "amazon_title", "amazon_price", "amazon_rating", "amazon_reviews",
+                "amazon_availability", "weight_grams", "weight_unit", "packed_length",
+                "packed_width", "packed_height", "source_url",
+            ])
 
             # Persist product selection across pagination
             sel_set = st.session_state.setdefault("inv_sel_products", set())
@@ -991,7 +1018,15 @@ elif page == "Inventory":
                     rerun()
 
             page_df = page_slice.copy()
-            page_df.insert(0, "Select", [pid in sel_set for pid in page_df["product_id"]])
+            page_df.insert(
+                0,
+                "Select",
+                pd.Series(
+                    [pid in sel_set for pid in page_df["product_id"]],
+                    index=page_df.index,
+                    dtype="bool",
+                ),
+            )
 
             edited_prod = st.data_editor(
                 page_df, use_container_width=True, hide_index=True,
@@ -1139,35 +1174,38 @@ elif page == "Inventory":
             _variant_rows = var_src.to_dict("records")
             _variant_labels = [f"{r.get('sku','')} · {r.get('grade') or 'No grade'} · {_colours(r.get('colours_json')) or 'No colour'} (ID {r['id']})" for r in _variant_rows]
             _variant_by_label = dict(zip(_variant_labels, _variant_rows))
-            _picked = st.selectbox("Variant", _variant_labels, key="inv_edit_variant_select")
-            _vr = _variant_by_label[_picked]
-            def _num_or_zero(value):
-                return int(value) if pd.notna(value) and value is not None else 0
-            def _money_or_zero(value):
-                return float(value) if pd.notna(value) and value is not None else 0.0
-            with st.form(f"edit_variant_{_vr['id']}"):
-                st.caption(f"Editing SKU `{_vr.get('sku','')}`. Changes apply only to this variant.")
-                _e1, _e2, _e3 = st.columns(3)
-                _qty = _e1.number_input("Quantity", min_value=0, step=1, value=_num_or_zero(_vr.get("quantity")))
-                _mrp = _e2.number_input("MRP (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("mrp")))
-                _purchase = _e3.number_input("Purchase price (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("purchase_price")))
-                _e4, _e5, _e6 = st.columns(3)
-                _selling = _e4.number_input("Selling price (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("selling_price")))
-                _osp = _e5.number_input("OSP (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("osp")))
-                _lot = _e6.text_input("Lot number", value=str(_vr.get("lot_number") or ""))
-                _variant_image = st.text_input("Variant image URL", value=str(_vr.get("variant_image") or ""))
-                _save_variant = st.form_submit_button("Save variant details", type="primary")
-            if _save_variant:
-                try:
-                    update_variant_details(int(_vr["id"]), {
-                        "quantity": int(_qty), "mrp": _mrp or None, "purchase_price": _purchase or None,
-                        "selling_price": _selling or None, "osp": _osp or None, "lot_number": _lot.strip() or None,
-                        "variant_image": _variant_image.strip(),
-                    }, user)
-                    st.success("Variant details updated.")
-                    rerun()
-                except Exception as e:
-                    st.error(str(e))
+            if not _variant_labels:
+                st.info("No variants match the current search and filters.")
+            else:
+                _picked = st.selectbox("Variant", _variant_labels, key="inv_edit_variant_select")
+                _vr = _variant_by_label[_picked]
+                def _num_or_zero(value):
+                    return int(value) if pd.notna(value) and value is not None else 0
+                def _money_or_zero(value):
+                    return float(value) if pd.notna(value) and value is not None else 0.0
+                with st.form(f"edit_variant_{_vr['id']}"):
+                    st.caption(f"Editing SKU `{_vr.get('sku','')}`. Changes apply only to this variant.")
+                    _e1, _e2, _e3 = st.columns(3)
+                    _qty = _e1.number_input("Quantity", min_value=0, step=1, value=_num_or_zero(_vr.get("quantity")))
+                    _mrp = _e2.number_input("MRP (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("mrp")))
+                    _purchase = _e3.number_input("Purchase price (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("purchase_price")))
+                    _e4, _e5, _e6 = st.columns(3)
+                    _selling = _e4.number_input("Selling price (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("selling_price")))
+                    _osp = _e5.number_input("OSP (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("osp")))
+                    _lot = _e6.text_input("Lot number", value=str(_vr.get("lot_number") or ""))
+                    _variant_image = st.text_input("Variant image URL", value=str(_vr.get("variant_image") or ""))
+                    _save_variant = st.form_submit_button("Save variant details", type="primary")
+                if _save_variant:
+                    try:
+                        update_variant_details(int(_vr["id"]), {
+                            "quantity": int(_qty), "mrp": _mrp or None, "purchase_price": _purchase or None,
+                            "selling_price": _selling or None, "osp": _osp or None, "lot_number": _lot.strip() or None,
+                            "variant_image": _variant_image.strip(),
+                        }, user)
+                        st.success("Variant details updated.")
+                        rerun()
+                    except Exception as e:
+                        st.error(str(e))
 
         if is_admin():
             sec("EDIT PRODUCT CONTENT")

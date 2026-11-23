@@ -2,12 +2,16 @@ import os, json, re
 import sys
 import sqlite3
 import base64
+import threading
 from datetime import datetime, timezone
 from hashlib import scrypt
 import hmac
 import streamlit as st
 import pymysql
 from pymysql.cursors import DictCursor
+import certifi
+from pymongo import MongoClient, UpdateOne, DeleteOne, InsertOne
+from sync_sqlite_to_mongodb import get_mongodb_uri
 from sku import generate_sku, colour_code, generate_product_handle, extract_physical_from_specs
 
 class _Row(dict):
@@ -54,7 +58,7 @@ class _Connection:
     @staticmethod
     def _sql(query):
         query = re.sub(r"\s+COLLATE\s+NOCASE\b", "", query, flags=re.I)
-        if _backend() == "sqlite":
+        if _backend() in ("sqlite", "mongodb"):
             query = query.replace("INSERT OR REPLACE INTO taxonomy_categories(gid,name,full_name) VALUES(?,?,?)",
                                   "INSERT OR REPLACE INTO taxonomy_categories(gid,name,full_name) VALUES(?,?,?)")
             return query
@@ -72,6 +76,229 @@ class _Connection:
         cursor = self._connection.cursor()
         cursor.executemany(self._sql(query), params)
         return _Cursor(cursor)
+
+
+_MONGO_CLIENT = None
+_MONGO_CLIENT_URI = None
+_MONGO_CLIENT_LOCK = threading.RLock()
+_MONGO_OPERATION_LOCK = threading.RLock()
+_MONGO_INDEXES_READY = set()
+
+
+def _mongo_settings():
+    try:
+        settings = dict(st.secrets.get("mongodb", {}))
+    except Exception:
+        settings = {}
+    uri = settings.get("uri") or get_mongodb_uri()
+    database = os.environ.get("MONGODB_DATABASE", settings.get("database", ""))
+    if not database:
+        raise RuntimeError(
+            "Set [mongodb].database in .streamlit/secrets.toml or MONGODB_DATABASE."
+        )
+    return uri, database
+
+
+def _mongo_database():
+    global _MONGO_CLIENT, _MONGO_CLIENT_URI
+    uri, database_name = _mongo_settings()
+    with _MONGO_CLIENT_LOCK:
+        if _MONGO_CLIENT is None or _MONGO_CLIENT_URI != uri:
+            if _MONGO_CLIENT is not None:
+                _MONGO_CLIENT.close()
+            _MONGO_CLIENT = MongoClient(
+                uri, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=15000
+            )
+            _MONGO_CLIENT_URI = uri
+    _MONGO_CLIENT.admin.command("ping")
+    database = _MONGO_CLIENT[database_name]
+    index_key = (uri, database_name)
+    with _MONGO_CLIENT_LOCK:
+        if index_key not in _MONGO_INDEXES_READY:
+            unique_indexes = {
+                "users": ("username",),
+                "categories": ("name", "code"),
+                "sub_categories": ("name", "code"),
+                "brands": ("name", "code"),
+                "grades": ("name", "code"),
+                "colours": ("name", "code"),
+                "abbreviations": ("name",),
+                "inventory": ("sku",),
+            }
+            for collection_name, fields in unique_indexes.items():
+                for field in fields:
+                    database[collection_name].create_index(
+                        [(field, 1)], unique=True, sparse=True
+                    )
+            _MONGO_INDEXES_READY.add(index_key)
+    return database
+
+
+def _sqlite_compatible_ddl(statement):
+    statement = re.sub(r"\s+ENGINE=InnoDB[^\n]*", "", statement, flags=re.I)
+    statement = re.sub(r"\bBIGINT\b", "INTEGER", statement, flags=re.I)
+    statement = re.sub(r"\bAUTO_INCREMENT\b", "AUTOINCREMENT", statement, flags=re.I)
+    statement = re.sub(r"\bTINYINT\b", "INTEGER", statement, flags=re.I)
+    statement = re.sub(r"\bLONGTEXT\b", "TEXT", statement, flags=re.I)
+    statement = re.sub(
+        r",\s*INDEX\s+idx_inventory_sku\(sku\),\s*INDEX\s+idx_inventory_name\(item_name,model_name\)",
+        "", statement, flags=re.I,
+    )
+    return statement
+
+
+def _mongo_row_key(row, primary_keys, table):
+    if primary_keys:
+        return tuple(row[key] for key in primary_keys)
+    if table == "schema_version":
+        return ("singleton",)
+    raise RuntimeError(f"MongoDB backend requires a primary key for table {table!r}.")
+
+
+def _sqlite_value(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    if value is not None and not isinstance(value, (str, int, float, bytes)):
+        # Convert BSON numeric/date values and any driver-specific scalar types.
+        if hasattr(value, "to_decimal"):
+            return float(value.to_decimal())
+        if hasattr(value, "isoformat"):
+            return value.isoformat()
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return str(value)
+    return value
+
+
+class _MongoSQLiteConnection:
+    """SQLite SQL compatibility layer backed by MongoDB table collections.
+
+    A request loads the configured Mongo collections into an in-memory SQLite
+    snapshot so the existing parameterized SQL and join logic remains intact.
+    Successful contexts write row changes back to MongoDB; exceptions discard
+    the snapshot without writing.
+    """
+
+    def __init__(self, mongo_database):
+        _MONGO_OPERATION_LOCK.acquire()
+        self._lock_held = True
+        self._mongo_database = mongo_database
+        self._sqlite = sqlite3.connect(":memory:", timeout=30)
+        self._sqlite.row_factory = sqlite3.Row
+        self._tables = {}
+        self._primary_keys = {}
+        self._mongo_ids = {}
+        self._original_rows = {}
+        self._next_integer_ids = {}
+        try:
+            for statement in _TABLE_DDL:
+                self._sqlite.execute(_sqlite_compatible_ddl(statement))
+            for statement in _TABLE_DDL:
+                match = re.search(r"CREATE TABLE IF NOT EXISTS\s+(\w+)", statement, re.I)
+                if match:
+                    self._tables[match.group(1)] = True
+            self._load_snapshot()
+        except Exception:
+            self.close()
+            raise
+
+    def _load_snapshot(self):
+        for table in self._tables:
+            info = self._sqlite.execute(f'PRAGMA table_info("{table}")').fetchall()
+            columns = [row[1] for row in info]
+            primary_keys = [row[1] for row in sorted(info, key=lambda item: item[5]) if row[5]]
+            self._primary_keys[table] = primary_keys
+            self._mongo_ids[table] = {}
+            self._original_rows[table] = {}
+            self._next_integer_ids[table] = 0
+            collection = self._mongo_database[table]
+            for document in collection.find({}):
+                if isinstance(document.get("id"), int):
+                    self._next_integer_ids[table] = max(
+                        self._next_integer_ids[table], document["id"]
+                    )
+                row = {column: _sqlite_value(document[column]) for column in columns if column in document}
+                if not row:
+                    continue
+                key = _mongo_row_key(row, primary_keys, table)
+                placeholders = ",".join("?" for _ in row)
+                column_sql = ",".join('"' + column.replace('"', '""') + '"' for column in row)
+                cursor = self._sqlite.execute(
+                    f'INSERT OR IGNORE INTO "{table}" ({column_sql}) VALUES ({placeholders})',
+                    tuple(row.values()),
+                )
+                if cursor.rowcount == 0:
+                    raise RuntimeError(
+                        f"MongoDB collection {table!r} has duplicate SQL primary/unique keys; "
+                        "use a clean, consistently synced MongoDB database for the app backend."
+                    )
+                self._mongo_ids[table][key] = document["_id"]
+                if primary_keys:
+                    where = " AND ".join(f'"{column}"=?' for column in primary_keys)
+                    stored = self._sqlite.execute(
+                        f'SELECT * FROM "{table}" WHERE {where}', key
+                    ).fetchone()
+                else:
+                    stored = self._sqlite.execute(
+                        f'SELECT * FROM "{table}" LIMIT 1'
+                    ).fetchone()
+                self._original_rows[table][key] = dict(stored)
+
+    def cursor(self):
+        return self._sqlite.cursor()
+
+    def execute(self, *args, **kwargs):
+        return self._sqlite.execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        return self._sqlite.executemany(*args, **kwargs)
+
+    def commit(self):
+        self._sqlite.commit()
+        existing_collections = set(self._mongo_database.list_collection_names())
+        for table in self._tables:
+            primary_keys = self._primary_keys[table]
+            old_ids = self._mongo_ids[table]
+            current = {}
+            for record in self._sqlite.execute(f'SELECT * FROM "{table}"').fetchall():
+                row = dict(record)
+                key = _mongo_row_key(row, primary_keys, table)
+                current[key] = row
+
+            operations = []
+            for key, mongo_id in old_ids.items():
+                if key not in current:
+                    operations.append(DeleteOne({"_id": mongo_id}))
+            for key, row in current.items():
+                if key in old_ids and row == self._original_rows[table].get(key):
+                    continue
+                mongo_id = old_ids.get(key)
+                if mongo_id is None:
+                    # The application `id` is the incrementing integer; let
+                    # MongoDB/PyMongo generate the separate ObjectId `_id`.
+                    document = dict(row)
+                    if "id" not in document:
+                        self._next_integer_ids[table] += 1
+                        document["id"] = self._next_integer_ids[table]
+                    operations.append(InsertOne(document))
+                else:
+                    operations.append(UpdateOne({"_id": mongo_id}, {"$set": row}))
+            if operations:
+                self._mongo_database[table].bulk_write(operations, ordered=True)
+            elif table not in existing_collections:
+                self._mongo_database.create_collection(table)
+
+    def rollback(self):
+        self._sqlite.rollback()
+
+    def close(self):
+        try:
+            self._sqlite.close()
+        finally:
+            if self._lock_held:
+                self._lock_held = False
+                _MONGO_OPERATION_LOCK.release()
 
 
 def _db_config():
@@ -96,18 +323,28 @@ def _db_config():
     }
 
 def _backend():
-    """Choose a backend from INVENTORY_DB or the Streamlit script arguments."""
-    backend = os.environ.get("INVENTORY_DB", "").strip().lower()
+    """Choose a backend from CLI, environment, secrets config, then default."""
+    backend = ""
+    # Streamlit versions differ: some preserve the `--` separator in sys.argv,
+    # while others strip it before executing the script. Search all script args.
+    args = sys.argv[1:]
+    for i, arg in enumerate(args):
+        if arg == "--db" and i + 1 < len(args):
+            backend = args[i + 1].strip().lower()
+        elif arg.startswith("--db="):
+            backend = arg.split("=", 1)[1].strip().lower()
+    backend = backend or os.environ.get("INVENTORY_DB", "").strip().lower()
     if not backend:
-        args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-        for i, arg in enumerate(args):
-            if arg == "--db" and i + 1 < len(args):
-                backend = args[i + 1].lower()
-            elif arg.startswith("--db="):
-                backend = arg.split("=", 1)[1].lower()
-    backend = backend or "mysql"
-    if backend not in ("mysql", "sqlite"):
-        raise RuntimeError("Database must be 'mysql' or 'sqlite' (use --db sqlite).")
+        try:
+            app_settings = st.secrets.get("app", {})
+            backend = str(
+                app_settings.get("database_backend", app_settings.get("backend", ""))
+            ).strip().lower()
+        except Exception:
+            backend = ""
+    backend = backend or "mongodb"
+    if backend not in ("mysql", "sqlite", "mongodb"):
+        raise RuntimeError("Database must be 'mysql', 'sqlite', or 'mongodb'.")
     return backend
 
 def now():
@@ -119,6 +356,8 @@ def get_conn():
         con = sqlite3.connect(path, timeout=30)
         con.row_factory = sqlite3.Row
         return _Connection(con)
+    if _backend() == "mongodb":
+        return _Connection(_MongoSQLiteConnection(_mongo_database()))
     cfg = _db_config()
     if not cfg["user"] or not cfg["password"] or not cfg["database"]:
         raise RuntimeError("Configure [mysql] username, password, and database in .streamlit/secrets.toml.")
@@ -189,7 +428,7 @@ _TABLE_DDL = [
 
 
 def _table_columns(c, table):
-    if _backend() == "sqlite":
+    if _backend() in ("sqlite", "mongodb"):
         return {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
     return {r["COLUMN_NAME"] for r in c.execute(
         "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (table,))}
@@ -197,13 +436,8 @@ def _table_columns(c, table):
 def init_db():
     with get_conn() as c:
         for statement in _TABLE_DDL:
-            if _backend() == "sqlite":
-                statement = re.sub(r"\s+ENGINE=InnoDB[^\n]*", "", statement, flags=re.I)
-                statement = re.sub(r"\bBIGINT\b", "INTEGER", statement, flags=re.I)
-                statement = re.sub(r"\bAUTO_INCREMENT\b", "AUTOINCREMENT", statement, flags=re.I)
-                statement = re.sub(r"\bTINYINT\b", "INTEGER", statement, flags=re.I)
-                statement = re.sub(r"\bLONGTEXT\b", "TEXT", statement, flags=re.I)
-                statement = re.sub(r",\s*INDEX\s+idx_inventory_sku\(sku\),\s*INDEX\s+idx_inventory_name\(item_name,model_name\)", "", statement, flags=re.I)
+            if _backend() in ("sqlite", "mongodb"):
+                statement = _sqlite_compatible_ddl(statement)
             c.execute(statement)
 
         row = c.execute("SELECT COUNT(*) AS n FROM schema_version").fetchone()
@@ -226,7 +460,10 @@ def init_db():
 
         # Rename ost → osp
         if "ost" in inv_cols and "osp" not in inv_cols:
-            c.execute("ALTER TABLE inventory CHANGE COLUMN ost osp DOUBLE NULL")
+            if _backend() == "mysql":
+                c.execute("ALTER TABLE inventory CHANGE COLUMN ost osp DOUBLE NULL")
+            else:
+                c.execute("ALTER TABLE inventory RENAME COLUMN ost TO osp")
             inv_cols.discard("ost")
             inv_cols.add("osp")
 
