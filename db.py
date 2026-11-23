@@ -1,4 +1,6 @@
 import os, json, re
+import sys
+import sqlite3
 import base64
 from datetime import datetime, timezone
 from hashlib import scrypt
@@ -52,6 +54,10 @@ class _Connection:
     @staticmethod
     def _sql(query):
         query = re.sub(r"\s+COLLATE\s+NOCASE\b", "", query, flags=re.I)
+        if _backend() == "sqlite":
+            query = query.replace("INSERT OR REPLACE INTO taxonomy_categories(gid,name,full_name) VALUES(?,?,?)",
+                                  "INSERT OR REPLACE INTO taxonomy_categories(gid,name,full_name) VALUES(?,?,?)")
+            return query
         query = query.replace("INSERT OR REPLACE INTO taxonomy_categories(gid,name,full_name) VALUES(?,?,?)",
             "INSERT INTO taxonomy_categories(gid,name,full_name) VALUES(?,?,?) "
             "ON DUPLICATE KEY UPDATE name=VALUES(name), full_name=VALUES(full_name)")
@@ -89,10 +95,30 @@ def _db_config():
         "autocommit": False,
     }
 
+def _backend():
+    """Choose a backend from INVENTORY_DB or the Streamlit script arguments."""
+    backend = os.environ.get("INVENTORY_DB", "").strip().lower()
+    if not backend:
+        args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+        for i, arg in enumerate(args):
+            if arg == "--db" and i + 1 < len(args):
+                backend = args[i + 1].lower()
+            elif arg.startswith("--db="):
+                backend = arg.split("=", 1)[1].lower()
+    backend = backend or "mysql"
+    if backend not in ("mysql", "sqlite"):
+        raise RuntimeError("Database must be 'mysql' or 'sqlite' (use --db sqlite).")
+    return backend
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 def get_conn():
+    if _backend() == "sqlite":
+        path = os.environ.get("SQLITE_PATH", "inventory.db")
+        con = sqlite3.connect(path, timeout=30)
+        con.row_factory = sqlite3.Row
+        return _Connection(con)
     cfg = _db_config()
     if not cfg["user"] or not cfg["password"] or not cfg["database"]:
         raise RuntimeError("Configure [mysql] username, password, and database in .streamlit/secrets.toml.")
@@ -142,7 +168,7 @@ _TABLE_DDL = [
       colour_code VARCHAR(255) NOT NULL DEFAULT '', colours_json LONGTEXT NOT NULL,
       quantity INT NOT NULL DEFAULT 0, mrp DOUBLE NULL, purchase_price DOUBLE NULL, selling_price DOUBLE NULL,
       sku VARCHAR(255) NOT NULL UNIQUE, lot_number VARCHAR(255), source_url TEXT, osp DOUBLE NULL,
-      capacity INT NULL, capacity_unit VARCHAR(32), amazon_asin VARCHAR(64), amazon_title TEXT, amazon_price TEXT,
+      capacity DOUBLE NULL, capacity_unit VARCHAR(32), amazon_asin VARCHAR(64), amazon_title TEXT, amazon_price TEXT,
       amazon_rating VARCHAR(64), amazon_reviews VARCHAR(64), amazon_availability TEXT, description LONGTEXT,
       amazon_about_this_item LONGTEXT, specifications_json LONGTEXT NOT NULL, images_json LONGTEXT NOT NULL,
       created_at VARCHAR(40) NOT NULL, updated_at VARCHAR(40) NOT NULL, created_by VARCHAR(255), modified_by VARCHAR(255),
@@ -163,12 +189,21 @@ _TABLE_DDL = [
 
 
 def _table_columns(c, table):
+    if _backend() == "sqlite":
+        return {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
     return {r["COLUMN_NAME"] for r in c.execute(
         "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (table,))}
 
 def init_db():
     with get_conn() as c:
         for statement in _TABLE_DDL:
+            if _backend() == "sqlite":
+                statement = re.sub(r"\s+ENGINE=InnoDB[^\n]*", "", statement, flags=re.I)
+                statement = re.sub(r"\bBIGINT\b", "INTEGER", statement, flags=re.I)
+                statement = re.sub(r"\bAUTO_INCREMENT\b", "AUTOINCREMENT", statement, flags=re.I)
+                statement = re.sub(r"\bTINYINT\b", "INTEGER", statement, flags=re.I)
+                statement = re.sub(r"\bLONGTEXT\b", "TEXT", statement, flags=re.I)
+                statement = re.sub(r",\s*INDEX\s+idx_inventory_sku\(sku\),\s*INDEX\s+idx_inventory_name\(item_name,model_name\)", "", statement, flags=re.I)
             c.execute(statement)
 
         row = c.execute("SELECT COUNT(*) AS n FROM schema_version").fetchone()
@@ -180,6 +215,15 @@ def init_db():
         # ── Non-destructive column migrations ────────────────────────────────
         inv_cols = _table_columns(c, "inventory")
 
+        # Upgrade older MySQL schemas where capacity was an integer.
+        if _backend() == "mysql":
+            cap_type = c.execute(
+                "SELECT DATA_TYPE FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='inventory' AND COLUMN_NAME='capacity'"
+            ).fetchone()
+            if cap_type and str(cap_type["DATA_TYPE"]).lower() not in ("double", "float", "decimal"):
+                c.execute("ALTER TABLE inventory MODIFY COLUMN capacity DOUBLE NULL")
+
         # Rename ost → osp
         if "ost" in inv_cols and "osp" not in inv_cols:
             c.execute("ALTER TABLE inventory CHANGE COLUMN ost osp DOUBLE NULL")
@@ -190,7 +234,7 @@ def init_db():
         for col, defn in [
             ("lot_number", "VARCHAR(255) NULL"), ("source_url", "TEXT NULL"),
             ("colours_json", "LONGTEXT NOT NULL"), ("updated_at", "VARCHAR(40) NOT NULL DEFAULT ''"),
-            ("osp", "DOUBLE NULL"), ("capacity", "INT NULL"), ("capacity_unit", "VARCHAR(32) NULL"),
+            ("osp", "DOUBLE NULL"), ("capacity", "DOUBLE NULL"), ("capacity_unit", "VARCHAR(32) NULL"),
             ("amazon_asin", "VARCHAR(64) NULL"), ("amazon_title", "TEXT NULL"), ("amazon_price", "TEXT NULL"),
             ("amazon_rating", "VARCHAR(64) NULL"), ("amazon_reviews", "VARCHAR(64) NULL"),
             ("amazon_availability", "TEXT NULL"), ("description", "LONGTEXT NULL"),

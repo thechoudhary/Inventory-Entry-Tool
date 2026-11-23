@@ -1205,8 +1205,8 @@ elif page == "Inventory":
                         ed_model = pb1.text_input("Model name", _clean(rep.get("model_name")),
                                                   disabled=is_synced)
                         _cap_val = rep.get("capacity")
-                        ed_cap   = pb2.number_input("Capacity", min_value=0, step=1,
-                                                    value=int(_cap_val) if pd.notna(_cap_val) and _cap_val else 0,
+                        ed_cap   = pb2.number_input("Capacity", min_value=0.0, step=0.1,
+                                                    value=float(_cap_val) if pd.notna(_cap_val) and _cap_val else 0.0,
                                                     disabled=is_synced)
                         _unit_opts2 = ["Select","L","mL","kg","g","GB","TB","W","kW","Ah","mAh","pieces","other"]
                         _cur_unit   = _clean(rep.get("capacity_unit")) or "Select"
@@ -1246,7 +1246,7 @@ elif page == "Inventory":
                                 raise ValueError("Specifications must be a JSON object (use { } with key/value pairs).")
                             update_product_content(row_ids, {
                                 "model_name": ed_model.strip(),
-                                "capacity": int(ed_cap) if ed_cap else None,
+                                "capacity": float(ed_cap) if ed_cap else None,
                                 "capacity_unit": ed_unit if ed_unit != "Select" else None,
                                 "description": ed_desc,
                                 "amazon_about_this_item": ed_about,
@@ -1336,7 +1336,7 @@ elif page == "Add Inventory":
         sub_cat_name = ac2.selectbox("Sub-category", ["Select"] + [r["name"] for r in sub_cats],
                                      key=f"subcat_{fc}")
     brand_name    = ac3.selectbox("Brand *",      option_labels(brands), key=f"brand_{fc}")
-    capacity      = ac4.number_input("Capacity",  min_value=0, step=1, value=0, key=f"cap_{fc}")
+    capacity      = ac4.number_input("Capacity", min_value=0.0, step=0.1, value=0.0, key=f"cap_{fc}")
     capacity_unit = ac5.selectbox("Capacity Unit",
                                   ["Select","L","mL","kg","g","GB","TB","W","kW","Ah","mAh","pieces","other"],
                                   key=f"unit_{fc}")
@@ -1467,7 +1467,7 @@ elif page == "Add Inventory":
                                "amazon_reviews":"","amazon_availability":"","description":"",
                                "amazon_about_this_item":"","specifications":{},"images":[],
                                "whats_in_the_box":""}
-                draft_capacity      = int(capacity) if capacity else None
+                draft_capacity      = float(capacity) if capacity else None
                 draft_capacity_unit = capacity_unit if capacity_unit != "Select" else None
 
                 # If the PRODUCT already exists (by handle), we already have all its
@@ -1584,8 +1584,8 @@ elif page == "Add Inventory":
         rc1, rc2 = st.columns(2)
         _unit_opts    = ["Select","L","mL","kg","g","GB","TB","W","kW","Ah","mAh","pieces","other"]
         _exist_unit   = draft.get("capacity_unit") or "Select"
-        review_capacity  = rc1.number_input("Capacity", min_value=0, step=1,
-                                            value=int(draft.get("capacity") or 0),
+        review_capacity  = rc1.number_input("Capacity", min_value=0.0, step=0.1,
+                                            value=float(draft.get("capacity") or 0),
                                             key=f"rv_cap_{first_sku}", disabled=product_exists)
         review_cap_unit  = rc2.selectbox("Capacity Unit", _unit_opts,
                                          index=_unit_opts.index(_exist_unit) if _exist_unit in _unit_opts else 0,
@@ -1798,7 +1798,7 @@ elif page == "Add Inventory":
                             ordered_images.append(url)
                     draft.update({
                         "item_name": review_item_name.strip(), "model_name": review_model_name.strip(),
-                        "capacity": int(review_capacity) if review_capacity else None,
+                        "capacity": float(review_capacity) if review_capacity else None,
                         "capacity_unit": review_cap_unit if review_cap_unit != "Select" else None,
                         "source_url": clean_amazon_url(review_source_url) if review_source_url.strip() else None,
                         "shopify_category": draft.get("shopify_category"),

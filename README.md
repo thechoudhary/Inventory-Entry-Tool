@@ -37,7 +37,7 @@ The current configurable pattern is `CATEGORY-BRAND-MODEL-COLOUR-GRADE`. Categor
 For multiple selected colours, this app creates one inventory record and one SKU. Selected colours are sorted alphabetically by colour name and their configured codes are concatenated into one colour segment (for example, Blue=BLU and Red=RED gives `BLURED`). Quantity applies to the combined-colour product record.
 
 ## Database
-The app uses the MySQL database configured in `.streamlit/secrets.toml`. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`, then set the RDS database name and password:
+The app uses the AWS MySQL database by default, configured in `.streamlit/secrets.toml`. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`, then set the RDS database name and password:
 
 ```toml
 [mysql]
@@ -49,6 +49,14 @@ password = "your actual password"
 ```
 
 The RDS security group must allow inbound MySQL traffic (port 3306) from the app host. Startup creates the application tables and applies non-destructive column migrations. Existing data in `inventory.db` is not copied automatically; export/import it separately before switching if it must be retained.
+
+To run against a local SQLite file instead, pass the backend parameter to Streamlit:
+
+```bash
+streamlit run app.py -- --db sqlite
+```
+
+This uses `inventory.db` in the project directory by default. To select a different SQLite file, set `SQLITE_PATH` before starting the app (for example, `SQLITE_PATH=/path/to/inventory.db streamlit run app.py -- --db sqlite`). You can also set `INVENTORY_DB=sqlite` instead of passing `--db sqlite`. MySQL remains the default when neither selector is set. The admin setup script follows the same `INVENTORY_DB` and `SQLITE_PATH` environment settings, e.g. `INVENTORY_DB=sqlite python setup_admin.py`.
 
 If an admin account already exists but its password hash came from an earlier MySQL build, reset it with `python setup_admin.py --reset-password admin` and follow the prompts. Password hashes now use a compact encoding that fits the MySQL column.
 
