@@ -2,15 +2,16 @@ import os, json, re
 import sys
 import sqlite3
 import base64
-import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from hashlib import scrypt
+from functools import wraps
 import hmac
+import hashlib
 import streamlit as st
 import pymysql
 from pymysql.cursors import DictCursor
 import certifi
-from pymongo import MongoClient, UpdateOne, DeleteOne, InsertOne
 from sync_sqlite_to_mongodb import get_mongodb_uri
 from sku import generate_sku, colour_code, generate_product_handle, extract_physical_from_specs
 
@@ -58,7 +59,7 @@ class _Connection:
     @staticmethod
     def _sql(query):
         query = re.sub(r"\s+COLLATE\s+NOCASE\b", "", query, flags=re.I)
-        if _backend() in ("sqlite", "mongodb"):
+        if _backend() == "sqlite":
             query = query.replace("INSERT OR REPLACE INTO taxonomy_categories(gid,name,full_name) VALUES(?,?,?)",
                                   "INSERT OR REPLACE INTO taxonomy_categories(gid,name,full_name) VALUES(?,?,?)")
             return query
@@ -78,13 +79,6 @@ class _Connection:
         return _Cursor(cursor)
 
 
-_MONGO_CLIENT = None
-_MONGO_CLIENT_URI = None
-_MONGO_CLIENT_LOCK = threading.RLock()
-_MONGO_OPERATION_LOCK = threading.RLock()
-_MONGO_INDEXES_READY = set()
-
-
 def _mongo_settings():
     try:
         settings = dict(st.secrets.get("mongodb", {}))
@@ -100,38 +94,28 @@ def _mongo_settings():
 
 
 def _mongo_database():
-    global _MONGO_CLIENT, _MONGO_CLIENT_URI
     uri, database_name = _mongo_settings()
-    with _MONGO_CLIENT_LOCK:
-        if _MONGO_CLIENT is None or _MONGO_CLIENT_URI != uri:
-            if _MONGO_CLIENT is not None:
-                _MONGO_CLIENT.close()
-            _MONGO_CLIENT = MongoClient(
-                uri, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=15000
-            )
-            _MONGO_CLIENT_URI = uri
-    _MONGO_CLIENT.admin.command("ping")
-    database = _MONGO_CLIENT[database_name]
-    index_key = (uri, database_name)
-    with _MONGO_CLIENT_LOCK:
-        if index_key not in _MONGO_INDEXES_READY:
-            unique_indexes = {
-                "users": ("username",),
-                "categories": ("name", "code"),
-                "sub_categories": ("name", "code"),
-                "brands": ("name", "code"),
-                "grades": ("name", "code"),
-                "colours": ("name", "code"),
-                "abbreviations": ("name",),
-                "inventory": ("sku",),
-            }
-            for collection_name, fields in unique_indexes.items():
-                for field in fields:
-                    database[collection_name].create_index(
-                        [(field, 1)], unique=True, sparse=True
-                    )
-            _MONGO_INDEXES_READY.add(index_key)
-    return database
+    # This module is deliberately separate: app.py reloads db.py to pick up
+    # code changes, while this client pool must survive ordinary reruns.
+    import mongo_runtime
+    return mongo_runtime.get_database(uri, database_name, certifi.where())
+
+
+def _mongo_api(function):
+    """Route a database API to its native MongoDB implementation when selected."""
+    @wraps(function)
+    def routed(*args, **kwargs):
+        if _backend() == "mongodb":
+            import importlib
+            import db_mongo
+            # Streamlit reloads this module during a script rerun; the native
+            # Mongo module may have been imported earlier and can lag after an
+            # in-place code update. Reload only when the routed API is missing.
+            if not hasattr(db_mongo, function.__name__):
+                db_mongo = importlib.reload(db_mongo)
+            return getattr(db_mongo, function.__name__)(*args, **kwargs)
+        return function(*args, **kwargs)
+    return routed
 
 
 def _sqlite_compatible_ddl(statement):
@@ -145,160 +129,6 @@ def _sqlite_compatible_ddl(statement):
         "", statement, flags=re.I,
     )
     return statement
-
-
-def _mongo_row_key(row, primary_keys, table):
-    if primary_keys:
-        return tuple(row[key] for key in primary_keys)
-    if table == "schema_version":
-        return ("singleton",)
-    raise RuntimeError(f"MongoDB backend requires a primary key for table {table!r}.")
-
-
-def _sqlite_value(value):
-    if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False, default=str)
-    if value is not None and not isinstance(value, (str, int, float, bytes)):
-        # Convert BSON numeric/date values and any driver-specific scalar types.
-        if hasattr(value, "to_decimal"):
-            return float(value.to_decimal())
-        if hasattr(value, "isoformat"):
-            return value.isoformat()
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return str(value)
-    return value
-
-
-class _MongoSQLiteConnection:
-    """SQLite SQL compatibility layer backed by MongoDB table collections.
-
-    A request loads the configured Mongo collections into an in-memory SQLite
-    snapshot so the existing parameterized SQL and join logic remains intact.
-    Successful contexts write row changes back to MongoDB; exceptions discard
-    the snapshot without writing.
-    """
-
-    def __init__(self, mongo_database):
-        _MONGO_OPERATION_LOCK.acquire()
-        self._lock_held = True
-        self._mongo_database = mongo_database
-        self._sqlite = sqlite3.connect(":memory:", timeout=30)
-        self._sqlite.row_factory = sqlite3.Row
-        self._tables = {}
-        self._primary_keys = {}
-        self._mongo_ids = {}
-        self._original_rows = {}
-        self._next_integer_ids = {}
-        try:
-            for statement in _TABLE_DDL:
-                self._sqlite.execute(_sqlite_compatible_ddl(statement))
-            for statement in _TABLE_DDL:
-                match = re.search(r"CREATE TABLE IF NOT EXISTS\s+(\w+)", statement, re.I)
-                if match:
-                    self._tables[match.group(1)] = True
-            self._load_snapshot()
-        except Exception:
-            self.close()
-            raise
-
-    def _load_snapshot(self):
-        for table in self._tables:
-            info = self._sqlite.execute(f'PRAGMA table_info("{table}")').fetchall()
-            columns = [row[1] for row in info]
-            primary_keys = [row[1] for row in sorted(info, key=lambda item: item[5]) if row[5]]
-            self._primary_keys[table] = primary_keys
-            self._mongo_ids[table] = {}
-            self._original_rows[table] = {}
-            self._next_integer_ids[table] = 0
-            collection = self._mongo_database[table]
-            for document in collection.find({}):
-                if isinstance(document.get("id"), int):
-                    self._next_integer_ids[table] = max(
-                        self._next_integer_ids[table], document["id"]
-                    )
-                row = {column: _sqlite_value(document[column]) for column in columns if column in document}
-                if not row:
-                    continue
-                key = _mongo_row_key(row, primary_keys, table)
-                placeholders = ",".join("?" for _ in row)
-                column_sql = ",".join('"' + column.replace('"', '""') + '"' for column in row)
-                cursor = self._sqlite.execute(
-                    f'INSERT OR IGNORE INTO "{table}" ({column_sql}) VALUES ({placeholders})',
-                    tuple(row.values()),
-                )
-                if cursor.rowcount == 0:
-                    raise RuntimeError(
-                        f"MongoDB collection {table!r} has duplicate SQL primary/unique keys; "
-                        "use a clean, consistently synced MongoDB database for the app backend."
-                    )
-                self._mongo_ids[table][key] = document["_id"]
-                if primary_keys:
-                    where = " AND ".join(f'"{column}"=?' for column in primary_keys)
-                    stored = self._sqlite.execute(
-                        f'SELECT * FROM "{table}" WHERE {where}', key
-                    ).fetchone()
-                else:
-                    stored = self._sqlite.execute(
-                        f'SELECT * FROM "{table}" LIMIT 1'
-                    ).fetchone()
-                self._original_rows[table][key] = dict(stored)
-
-    def cursor(self):
-        return self._sqlite.cursor()
-
-    def execute(self, *args, **kwargs):
-        return self._sqlite.execute(*args, **kwargs)
-
-    def executemany(self, *args, **kwargs):
-        return self._sqlite.executemany(*args, **kwargs)
-
-    def commit(self):
-        self._sqlite.commit()
-        existing_collections = set(self._mongo_database.list_collection_names())
-        for table in self._tables:
-            primary_keys = self._primary_keys[table]
-            old_ids = self._mongo_ids[table]
-            current = {}
-            for record in self._sqlite.execute(f'SELECT * FROM "{table}"').fetchall():
-                row = dict(record)
-                key = _mongo_row_key(row, primary_keys, table)
-                current[key] = row
-
-            operations = []
-            for key, mongo_id in old_ids.items():
-                if key not in current:
-                    operations.append(DeleteOne({"_id": mongo_id}))
-            for key, row in current.items():
-                if key in old_ids and row == self._original_rows[table].get(key):
-                    continue
-                mongo_id = old_ids.get(key)
-                if mongo_id is None:
-                    # The application `id` is the incrementing integer; let
-                    # MongoDB/PyMongo generate the separate ObjectId `_id`.
-                    document = dict(row)
-                    if "id" not in document:
-                        self._next_integer_ids[table] += 1
-                        document["id"] = self._next_integer_ids[table]
-                    operations.append(InsertOne(document))
-                else:
-                    operations.append(UpdateOne({"_id": mongo_id}, {"$set": row}))
-            if operations:
-                self._mongo_database[table].bulk_write(operations, ordered=True)
-            elif table not in existing_collections:
-                self._mongo_database.create_collection(table)
-
-    def rollback(self):
-        self._sqlite.rollback()
-
-    def close(self):
-        try:
-            self._sqlite.close()
-        finally:
-            if self._lock_held:
-                self._lock_held = False
-                _MONGO_OPERATION_LOCK.release()
 
 
 def _db_config():
@@ -357,7 +187,7 @@ def get_conn():
         con.row_factory = sqlite3.Row
         return _Connection(con)
     if _backend() == "mongodb":
-        return _Connection(_MongoSQLiteConnection(_mongo_database()))
+        raise RuntimeError("MongoDB uses native database API functions; get_conn() is SQL-only.")
     cfg = _db_config()
     if not cfg["user"] or not cfg["password"] or not cfg["database"]:
         raise RuntimeError("Configure [mysql] username, password, and database in .streamlit/secrets.toml.")
@@ -413,7 +243,8 @@ _TABLE_DDL = [
       created_at VARCHAR(40) NOT NULL, updated_at VARCHAR(40) NOT NULL, created_by VARCHAR(255), modified_by VARCHAR(255),
       whats_in_the_box LONGTEXT, weight_grams DOUBLE NULL, weight_unit VARCHAR(32), packed_length DOUBLE NULL,
       packed_width DOUBLE NULL, packed_height DOUBLE NULL, shopify_status VARCHAR(32), shopify_pushed_at VARCHAR(40),
-      shopify_synced_qty INT NOT NULL DEFAULT 0, variant_image TEXT, product_handle VARCHAR(255), hs_code VARCHAR(32),
+      shopify_synced_qty INT NOT NULL DEFAULT 0, shopify_previous_sku VARCHAR(255) NULL,
+      variant_image TEXT, product_handle VARCHAR(255), hs_code VARCHAR(32),
       warehouse_location VARCHAR(255), shopify_category VARCHAR(255), shopify_category_id VARCHAR(255),
       INDEX idx_inventory_sku(sku), INDEX idx_inventory_name(item_name,model_name)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
@@ -428,15 +259,20 @@ _TABLE_DDL = [
 
 
 def _table_columns(c, table):
-    if _backend() in ("sqlite", "mongodb"):
+    if _backend() == "sqlite":
         return {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
     return {r["COLUMN_NAME"] for r in c.execute(
         "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (table,))}
 
 def init_db():
+    # MongoDB has its own native index and migration setup; it does not use SQL DDL.
+    if _backend() == "mongodb":
+        import db_mongo
+        return db_mongo.init_db()
+
     with get_conn() as c:
         for statement in _TABLE_DDL:
-            if _backend() in ("sqlite", "mongodb"):
+            if _backend() == "sqlite":
                 statement = _sqlite_compatible_ddl(statement)
             c.execute(statement)
 
@@ -482,7 +318,8 @@ def init_db():
             ("weight_unit", "VARCHAR(32) NULL"), ("packed_length", "DOUBLE NULL"),
             ("packed_width", "DOUBLE NULL"), ("packed_height", "DOUBLE NULL"),
             ("shopify_status", "VARCHAR(32) NULL"), ("shopify_pushed_at", "VARCHAR(40) NULL"),
-            ("shopify_synced_qty", "INT NOT NULL DEFAULT 0"), ("variant_image", "TEXT NULL"),
+            ("shopify_synced_qty", "INT NOT NULL DEFAULT 0"), ("shopify_previous_sku", "VARCHAR(255) NULL"),
+            ("variant_image", "TEXT NULL"),
             ("product_handle", "VARCHAR(255) NULL"), ("hs_code", "VARCHAR(32) NULL"),
             ("warehouse_location", "VARCHAR(255) NULL"), ("shopify_category", "VARCHAR(255) NULL"),
             ("shopify_category_id", "VARCHAR(255) NULL"),
@@ -530,6 +367,7 @@ def init_db():
         backfill_physical_from_specs()
 
 
+@_mongo_api
 def backfill_physical_from_specs():
     """Fill weight / packed dimensions from the specifications JSON for rows
     that are missing them — covers records created before the parser handled
@@ -557,6 +395,7 @@ def backfill_physical_from_specs():
                 c.execute(f"UPDATE inventory SET {', '.join(sets)} WHERE id=?", params)
 
 
+@_mongo_api
 def backfill_product_handles():
     """Compute product_handle for any inventory rows missing one.
 
@@ -618,19 +457,29 @@ def _actor_name(actor):
     return actor.get("username") if actor else "system"
 
 def _audit(c, actor, entity_type, entity_id, action, old=None, new=None):
+    def compact(value):
+        if value is None:
+            return None
+        raw = json.dumps(value, default=str, ensure_ascii=False, separators=(",", ":"))
+        if len(raw) <= 4096:
+            return raw
+        return json.dumps({"_truncated": True, "original_chars": len(raw),
+                           "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                           "preview": raw[:512]}, ensure_ascii=False)
     c.execute(
         "INSERT INTO audit_log(user_id,username,entity_type,entity_id,action,old_value,new_value,created_at,created_by) "
         "VALUES(?,?,?,?,?,?,?,?,?)",
         (actor.get("id") if actor else None,
          _actor_name(actor), entity_type, entity_id, action,
-         json.dumps(old, default=str) if old is not None else None,
-         json.dumps(new, default=str) if new is not None else None,
+         compact(old), compact(new),
          now(), _actor_name(actor)))
 
+@_mongo_api
 def admin_count():
     with get_conn() as c:
         return c.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND active=1").fetchone()[0]
 
+@_mongo_api
 def create_initial_admin(username, password):
     with get_conn() as c:
         if c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
@@ -643,6 +492,7 @@ def create_initial_admin(username, password):
                cur.lastrowid,
                "create_admin", new={"username": username.strip(), "role": "admin"})
 
+@_mongo_api
 def authenticate(username, password):
     with get_conn() as c:
         row = c.execute("SELECT * FROM users WHERE username=? COLLATE NOCASE AND active=1", (username,)).fetchone()
@@ -650,6 +500,7 @@ def authenticate(username, password):
             return None
         return {"id": row["id"], "username": row["username"], "role": row["role"]}
 
+@_mongo_api
 def create_user(username, password, role, actor):
     if not username or not re.fullmatch(r"[A-Za-z0-9_.-]{3,40}", username):
         raise ValueError("Username must be 3–40 characters (letters, numbers, dot, underscore, hyphen).")
@@ -661,11 +512,13 @@ def create_user(username, password, role, actor):
             (username, _hash_password(password), role, t, t, _actor_name(actor)))
         _audit(c, actor, "user", cur.lastrowid, "create", new={"username": username, "role": role})
 
+@_mongo_api
 def list_users():
     with get_conn() as c:
         return [dict(r) for r in c.execute(
             "SELECT id,username,role,active,created_at,updated_at,created_by,modified_by FROM users ORDER BY username")]
 
+@_mongo_api
 def set_user_active(user_id, active, actor):
     with get_conn() as c:
         row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
@@ -678,6 +531,7 @@ def set_user_active(user_id, active, actor):
         _audit(c, actor, "user", user_id, "status_change",
                old={"active": row["active"]}, new={"active": int(active)})
 
+@_mongo_api
 def change_password(user_id, password):
     with get_conn() as c:
         c.execute("UPDATE users SET password_hash=?,updated_at=? WHERE id=?",
@@ -688,6 +542,7 @@ def change_password(user_id, password):
 
 _MASTER_KINDS = ("categories", "brands", "grades", "colours", "abbreviations")
 
+@_mongo_api
 def list_master(kind, active_only=True):
     if kind not in _MASTER_KINDS: raise ValueError("Invalid master type.")
     with get_conn() as c:
@@ -700,6 +555,7 @@ def list_master(kind, active_only=True):
         sql += " ORDER BY name"
         return [dict(r) for r in c.execute(sql)]
 
+@_mongo_api
 def list_sub_categories(category_id=None, active_only=True):
     with get_conn() as c:
         conditions, params = [], []
@@ -718,6 +574,7 @@ def list_sub_categories(category_id=None, active_only=True):
         )
         return [dict(r) for r in c.execute(sql, params)]
 
+@_mongo_api
 def add_master(kind, name, code, priority, actor, parent_id=None):
     if kind not in _MASTER_KINDS and kind != "sub_categories":
         raise ValueError("Invalid master type.")
@@ -743,6 +600,7 @@ def add_master(kind, name, code, priority, actor, parent_id=None):
                 (name, code, t, t, _actor_name(actor)))
         _audit(c, actor, kind, cur.lastrowid, "create", new={"name": name, "code": code})
 
+@_mongo_api
 def update_master(kind, row_id, name, code, active, actor, parent_id=None):
     if kind not in _MASTER_KINDS and kind != "sub_categories":
         raise ValueError("Invalid master type.")
@@ -766,6 +624,7 @@ def update_master(kind, row_id, name, code, active, actor, parent_id=None):
         _audit(c, actor, kind, row_id, "update",
                old=dict(old), new={"name": name, "code": code, "active": active})
 
+@_mongo_api
 def deactivate_master(kind, row_id, actor):
     table = kind if kind in _MASTER_KINDS else "sub_categories"
     with get_conn() as c:
@@ -779,9 +638,16 @@ def _master(c, kind, row_id):
 
 # ── Inventory ─────────────────────────────────────────────────────────────────
 
+@_mongo_api
 def preview_variants(item_name, model_name, category_id, sub_category_id, brand_id, grade_id,
                      colour_names, quantity, actor):
     with get_conn() as c:
+        if not str(model_name or "").strip():
+            raise ValueError("Model name is required.")
+        if not grade_id:
+            raise ValueError("Grade is required.")
+        if not colour_names:
+            raise ValueError("Select at least one colour.")
         cat     = _master(c, "categories", category_id)
         brand   = _master(c, "brands", brand_id)
         grade   = _master(c, "grades", grade_id) if grade_id else None
@@ -848,10 +714,23 @@ def preview_variants(item_name, model_name, category_id, sub_category_id, brand_
             "existing_id": int(existing["id"]) if existing else None,
         }]
 
+@_mongo_api
+def preview_variants_batch(item_name, model_name, category_id, sub_category_id, brand_id, variants, actor):
+    return [preview_variants(item_name, model_name, category_id, sub_category_id, brand_id,
+                             row.get("grade_id"), row.get("selected_colours", []),
+                             row.get("quantity", 1), actor)[0] for row in variants]
+
+@_mongo_api
 def save_inventory_variants(draft, actor):
+    if not str(draft.get("model_name") or "").strip():
+        raise ValueError("Model name is required.")
     messages = []
     with get_conn() as c:
         for v in draft["variants"]:
+            if not v.get("grade_id", draft.get("grade_id")):
+                raise ValueError(f"Variant {v.get('sku', '')}: grade is required.")
+            if not v.get("selected_colours"):
+                raise ValueError(f"Variant {v.get('sku', '')}: select at least one colour.")
             if v["conflict"]:
                 raise ValueError(f"SKU {v['sku']} conflicts with an existing record.")
             existing     = c.execute("SELECT * FROM inventory WHERE sku=? COLLATE NOCASE", (v["sku"],)).fetchone()
@@ -928,6 +807,7 @@ def save_inventory_variants(draft, actor):
                                  f"with quantity {v_qty}.")
     return messages
 
+@_mongo_api
 def list_inventory():
     with get_conn() as c:
         return [dict(r) for r in c.execute("""
@@ -939,6 +819,174 @@ def list_inventory():
             LEFT JOIN grades g  ON g.id  = i.grade_id
             ORDER BY i.updated_at DESC""")]
 
+@_mongo_api
+def inventory_page(filters=None, page=0, page_size=50):
+    filters = filters or {}
+    page, page_size = max(0, int(page)), max(1, min(int(page_size), 200))
+    clauses, params = [], []
+    if filters.get("search"):
+        clauses.append("(i.sku LIKE ? OR i.item_name LIKE ? OR b.name LIKE ?)")
+        q = "%" + str(filters["search"]) + "%"
+        params.extend([q, q, q])
+    for field, expression in (("grade", "g.name"), ("brand", "b.name")):
+        if filters.get(field) and filters[field] != "All":
+            clauses.append(f"{expression}=?")
+            params.append(filters[field])
+    status = filters.get("status")
+    if status == "synced": clauses.append("i.shopify_status='synced'")
+    elif status == "modified": clauses.append("i.shopify_status='modified'")
+    elif status == "failed": clauses.append("i.shopify_status='failed'")
+    elif status == "not_pushed": clauses.append("(i.shopify_status IS NULL OR i.shopify_status='')")
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    base = (" FROM inventory i JOIN categories c ON c.id=i.category_id "
+            "LEFT JOIN sub_categories sc ON sc.id=i.sub_category_id "
+            "JOIN brands b ON b.id=i.brand_id LEFT JOIN grades g ON g.id=i.grade_id")
+    with get_conn() as c:
+        total = c.execute("SELECT COUNT(*)" + base + where, params).fetchone()[0]
+        rows = [dict(r) for r in c.execute("SELECT i.*,c.name AS category,sc.name AS sub_category,"
+            "b.name AS brand,g.name AS grade" + base + where +
+            " ORDER BY i.updated_at DESC,i.id DESC LIMIT ? OFFSET ?",
+            params + [page_size, page * page_size])]
+    return rows, int(total)
+
+@_mongo_api
+def inventory_browser(filters=None, view="variants", page=0, page_size=50, include_all=False):
+    filters = filters or {}
+    size, page = min(100, max(1, int(page_size))), max(0, int(page))
+    clauses, params = [], []
+    for key, column in (("category", "c.name"), ("sub_category", "sc.name"),
+                        ("brand", "b.name"), ("grade", "g.name"), ("colour", "i.colour_code")):
+        value = filters.get(key)
+        if value not in (None, "", "All"):
+            clauses.append(f"{column}=?"); params.append(value)
+    if filters.get("search"):
+        clauses.append("(i.sku LIKE ? OR i.item_name LIKE ? OR i.model_name LIKE ? OR b.name LIKE ?)")
+        q = str(filters["search"]) + "%"
+        params.extend([q, q, q, q])
+    if filters.get("product_id") not in (None, "", "All"):
+        clauses.append("COALESCE(NULLIF(i.product_handle,''),i.item_name)=?"); params.append(filters["product_id"])
+    if filters.get("created_date") not in (None, "", "All"):
+        clauses.append("i.created_at LIKE ?"); params.append(str(filters["created_date"]) + "%")
+    if filters.get("source_url") == "Has URL": clauses.append("i.source_url IS NOT NULL AND TRIM(i.source_url)<>''")
+    elif filters.get("source_url") == "No URL": clauses.append("(i.source_url IS NULL OR TRIM(i.source_url)='')")
+    status = filters.get("shopify_status")
+    if view == "variants" and status in ("synced", "modified", "failed"):
+        clauses.append("i.shopify_status=?"); params.append(status)
+    elif view == "variants" and status == "not_pushed": clauses.append("(i.shopify_status IS NULL OR i.shopify_status='')")
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    base = (" FROM inventory i JOIN categories c ON c.id=i.category_id "
+            "LEFT JOIN sub_categories sc ON sc.id=i.sub_category_id "
+            "JOIN brands b ON b.id=i.brand_id LEFT JOIN grades g ON g.id=i.grade_id")
+    with get_conn() as c:
+        metric = c.execute("SELECT COUNT(*) AS records,COALESCE(SUM(i.quantity),0) AS units,"
+            "SUM(CASE WHEN i.quantity>0 THEN 1 ELSE 0 END) AS in_stock,"
+            "SUM(CASE WHEN i.quantity=0 THEN 1 ELSE 0 END) AS out_stock" + base + where, params).fetchone()
+        metrics = {k: int(metric[k] or 0) for k in ("records", "units", "in_stock", "out_stock")}
+        if view == "products":
+            grouped = ("SELECT COALESCE(NULLIF(i.product_handle,''),i.item_name) AS product_id,MIN(i.id) AS rep_id,"
+                       "COUNT(*) AS variants,COALESCE(SUM(i.quantity),0) AS total_qty,"
+                       "SUM(CASE WHEN i.shopify_status='synced' THEN 1 ELSE 0 END) AS synced,MAX(i.updated_at) AS last_updated" +
+                       base + where + " GROUP BY COALESCE(NULLIF(i.product_handle,''),i.item_name)")
+            want = filters.get("shopify_product_status")
+            group_status = "CASE WHEN synced=variants THEN '✅ Sync' WHEN synced>0 THEN '◐ Modified' ELSE 'Not Sync' END"
+            outer = f"SELECT * FROM ({grouped}) grouped"
+            if want not in (None, "", "All"):
+                outer += f" WHERE {group_status}=?"; params_page = params + [want]
+            else: params_page = params
+            total = int(c.execute("SELECT COUNT(*) AS n FROM (" + outer + ") counted", params_page).fetchone()["n"])
+            groups = [dict(r) for r in c.execute(outer + " ORDER BY last_updated DESC,product_id LIMIT ? OFFSET ?",
+                                                  params_page + [size, page * size])]
+            ids = [r["rep_id"] for r in groups]
+            if ids:
+                marks = ",".join(["?"] * len(ids))
+                records = [dict(r) for r in c.execute("SELECT i.*,c.name AS category,sc.name AS sub_category,b.name AS brand,g.name AS grade" + base +
+                    f" WHERE i.id IN ({marks})", ids)]
+                by_id = {r["id"]: r for r in records}
+                rows = []
+                for group in groups:
+                    record = by_id.get(group["rep_id"], {})
+                    record.update(product_id=group["product_id"], variants=group["variants"],
+                        total_qty=group["total_qty"], product_status=("✅ Sync" if group["synced"] == group["variants"] else
+                        ("◐ Modified" if group["synced"] else "Not Sync")))
+                    rows.append(record)
+            else: rows = []
+        else:
+            total = int(c.execute("SELECT COUNT(*) AS n" + base + where, params).fetchone()["n"])
+            cols = "i.*,c.name AS category,sc.name AS sub_category,b.name AS brand,g.name AS grade" if include_all else (
+                "i.id,i.product_handle,i.sku,i.item_name,i.model_name,i.category_id,i.sub_category_id,i.brand_id,i.grade_id,"
+                "i.colour_code,i.colours_json,i.quantity,i.mrp,i.purchase_price,i.selling_price,i.osp,i.lot_number,"
+                "i.variant_image,i.shopify_status,i.shopify_pushed_at,i.created_at,i.created_by,i.modified_by,i.updated_at,i.source_url,"
+                "c.name AS category,sc.name AS sub_category,b.name AS brand,g.name AS grade")
+            rows = [dict(r) for r in c.execute("SELECT " + cols + base + where +
+                " ORDER BY i.updated_at DESC,i.id DESC LIMIT ? OFFSET ?", params + [size, page * size])]
+    return rows, total, metrics
+
+@_mongo_api
+def inventory_filter_options():
+    with get_conn() as c:
+        dates = [r[0] for r in c.execute("SELECT DISTINCT SUBSTR(created_at,1,10) FROM inventory WHERE created_at IS NOT NULL ORDER BY 1 DESC")]
+        colours = [r[0] for r in c.execute("SELECT DISTINCT colour_code FROM inventory WHERE colour_code IS NOT NULL AND colour_code<>'' ORDER BY 1")]
+    return {"dates": dates, "colours": colours}
+
+@_mongo_api
+def inventory_for_products(handles=None, row_ids=None, item_names=None):
+    handles, row_ids, item_names = list(handles or []), [int(v) for v in (row_ids or [])], list(item_names or [])
+    clauses, params = [], []
+    if handles:
+        clauses.append("i.product_handle IN (" + ",".join(["?"] * len(handles)) + ")")
+        params.extend(handles)
+    if row_ids:
+        clauses.append("i.id IN (" + ",".join(["?"] * len(row_ids)) + ")")
+        params.extend(row_ids)
+    if item_names:
+        clauses.append("(i.item_name IN (" + ",".join(["?"] * len(item_names)) + ") AND (i.product_handle IS NULL OR i.product_handle=''))")
+        params.extend(item_names)
+    if not clauses:
+        return []
+    with get_conn() as c:
+        return [dict(r) for r in c.execute("SELECT i.*,c.name AS category,sc.name AS sub_category,"
+            "b.name AS brand,g.name AS grade FROM inventory i JOIN categories c ON c.id=i.category_id "
+            "LEFT JOIN sub_categories sc ON sc.id=i.sub_category_id JOIN brands b ON b.id=i.brand_id "
+            "LEFT JOIN grades g ON g.id=i.grade_id WHERE " + " OR ".join(clauses) + " ORDER BY i.id", params)]
+
+@_mongo_api
+def dashboard_inventory():
+    """Load only the fields needed by the dashboard summary and recent rows."""
+    with get_conn() as c:
+        return [dict(r) for r in c.execute("""
+            SELECT i.id,i.sku,i.item_name,i.product_handle,i.created_at,i.updated_at,
+                   i.created_by,i.modified_by,i.quantity,i.selling_price,
+                   c.name AS category, sc.name AS sub_category, b.name AS brand
+            FROM inventory i
+            JOIN categories c ON c.id=i.category_id
+            LEFT JOIN sub_categories sc ON sc.id=i.sub_category_id
+            JOIN brands b ON b.id=i.brand_id
+            ORDER BY i.updated_at DESC""")]
+
+@_mongo_api
+def dashboard_summary(report_user="All users"):
+    with get_conn() as c:
+        where = " WHERE i.created_by=?" if report_user != "All users" else ""
+        params = (report_user,) if where else ()
+        row = c.execute("SELECT COUNT(*) AS records, COALESCE(SUM(quantity),0) AS units, "
+                        "COUNT(DISTINCT sku) AS unique_skus, SUM(CASE WHEN quantity=0 THEN 1 ELSE 0 END) AS zero_stock "
+                        "FROM inventory i" + where, params).fetchone()
+        recent = [dict(r) for r in c.execute("SELECT i.sku,i.item_name,b.name AS brand,sc.name AS sub_category, "
+            "c.name AS category,i.quantity,i.selling_price,i.created_by,i.modified_by,i.updated_at "
+            "FROM inventory i JOIN categories c ON c.id=i.category_id LEFT JOIN sub_categories sc ON sc.id=i.sub_category_id "
+            "JOIN brands b ON b.id=i.brand_id" + where + " ORDER BY i.updated_at DESC LIMIT 10", params)]
+        local_today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        day_start = datetime.combine(local_today, datetime.min.time(), ZoneInfo("Asia/Kolkata")).astimezone(timezone.utc).isoformat(timespec="seconds")
+        day_end = (datetime.fromisoformat(day_start) + timedelta(days=1)).isoformat(timespec="seconds")
+        today_rows = c.execute("SELECT product_handle,id FROM inventory WHERE created_at>=? AND created_at<?" +
+                               (" AND created_by=?" if where else ""),
+                               (day_start, day_end, report_user) if where else (day_start, day_end)).fetchall()
+        product_keys = {(r["product_handle"] or f"inventory:{r['id']}") for r in today_rows}
+        return {"records": int(row["records"] or 0), "units": int(row["units"] or 0),
+                "unique_skus": int(row["unique_skus"] or 0), "zero_stock": int(row["zero_stock"] or 0),
+                "products_today": len(product_keys), "recent": recent}
+
+@_mongo_api
 def get_inventory_by_id(row_id):
     with get_conn() as c:
         row = c.execute("""
@@ -953,10 +1001,16 @@ def get_inventory_by_id(row_id):
         if not row: raise ValueError("Inventory record not found.")
         return dict(row)
 
+@_mongo_api
 def update_variant_details(row_id, changes, actor):
-    """Update stock and commercial details for one inventory variant."""
+    """Update variant details, including attributes that determine its SKU."""
     allowed = ("quantity", "mrp", "purchase_price", "selling_price", "osp", "lot_number", "variant_image")
     with get_conn() as c:
+        # Streamlit may reuse its cached DB initializer after an in-place code
+        # update. Apply this additive migration here as well so an already
+        # running SQLite/MySQL process can edit variants without a restart.
+        if "shopify_previous_sku" not in _table_columns(c, "inventory"):
+            c.execute("ALTER TABLE inventory ADD COLUMN shopify_previous_sku VARCHAR(255) NULL")
         row = c.execute("SELECT * FROM inventory WHERE id=?", (row_id,)).fetchone()
         if not row:
             raise ValueError("Inventory record not found.")
@@ -964,13 +1018,64 @@ def update_variant_details(row_id, changes, actor):
         vals = {key: changes.get(key, row[key]) for key in allowed}
         if int(vals["quantity"]) < 0:
             raise ValueError("Quantity cannot be negative.")
-        status = "modified" if row["shopify_status"] == "synced" else row["shopify_status"]
-        c.execute("""UPDATE inventory SET quantity=?,mrp=?,purchase_price=?,selling_price=?,osp=?,
-                     lot_number=?,variant_image=?,shopify_status=?,updated_at=?,modified_by=? WHERE id=?""",
-                  (int(vals["quantity"]), vals["mrp"], vals["purchase_price"], vals["selling_price"],
-                   vals["osp"], vals["lot_number"], vals["variant_image"], status, now(), _actor_name(actor), row_id))
-        _audit(c, actor, "inventory", row_id, "update_variant_details", old=old, new=vals)
+        values = {**vals, "quantity": int(vals["quantity"])}
+        sku = row["sku"]
+        if "grade_id" in changes or "colour_names" in changes:
+            grade_id = changes.get("grade_id", row["grade_id"])
+            grade_id = int(grade_id) if grade_id not in (None, "") else None
+            if not grade_id:
+                raise ValueError("Grade is required.")
+            try:
+                old_colours = json.loads(row["colours_json"] or "[]")
+            except (TypeError, ValueError):
+                old_colours = []
+            colour_names = changes.get("colour_names", old_colours) or []
+            colour_names = sorted({str(name).strip() for name in colour_names if str(name).strip()}, key=str.casefold)
+            if not colour_names:
+                raise ValueError("Select at least one colour.")
+            if grade_id != row["grade_id"] or sorted(old_colours, key=str.casefold) != colour_names:
+                grade = _master(c, "grades", grade_id) if grade_id else None
+                if grade_id and not grade:
+                    raise ValueError("Selected grade is inactive or unavailable.")
+                colours = []
+                for name in colour_names:
+                    colour = c.execute("SELECT name,code FROM colours WHERE active=1 AND name=? COLLATE NOCASE", (name,)).fetchone()
+                    if not colour:
+                        raise ValueError(f"Colour '{name}' is inactive or unavailable.")
+                    colours.append(dict(colour))
+                colours.sort(key=lambda item: item["name"].casefold())
+                category = _master(c, "categories", row["category_id"])
+                subcategory = _master(c, "sub_categories", row["sub_category_id"]) if row["sub_category_id"] else None
+                brand = _master(c, "brands", row["brand_id"])
+                if not category or not brand:
+                    raise ValueError("The variant category or brand is no longer available.")
+                abbreviation_rows = c.execute(
+                    "SELECT name,code,priority FROM abbreviations WHERE active=1 ORDER BY priority DESC,length(name) DESC"
+                ).fetchall()
+                colour_code_value = "".join(re.sub(r"\s+", "", color["code"]).upper() for color in colours)
+                sku = generate_sku((subcategory or category)["code"], brand["code"], row["item_name"],
+                    row["model_name"], grade["code"] if grade else "", colour_code_value,
+                    [dict(item) for item in abbreviation_rows])
+                duplicate = c.execute("SELECT id FROM inventory WHERE sku=? COLLATE NOCASE AND id<>?", (sku, row_id)).fetchone()
+                if duplicate:
+                    raise ValueError(f"SKU {sku} is already assigned to another inventory variant.")
+                values.update({"grade_id": grade_id, "colour_code": colour_code_value,
+                               "colours_json": json.dumps([color["name"] for color in colours]), "sku": sku})
+        sku_changed = sku != row["sku"]
+        previous_sku = row["shopify_previous_sku"]
+        if sku_changed and previous_sku and sku.casefold() == str(previous_sku).casefold():
+            previous_sku = None
+        elif sku_changed and row["shopify_pushed_at"]:
+            previous_sku = previous_sku or row["sku"]
+        status = "modified" if row["shopify_status"] == "synced" or sku_changed else row["shopify_status"]
+        values.update({"sku": sku, "shopify_previous_sku": previous_sku, "shopify_status": status,
+                       "updated_at": now(), "modified_by": _actor_name(actor)})
+        assignments = ",".join(f"{key}=?" for key in values)
+        c.execute(f"UPDATE inventory SET {assignments} WHERE id=?", (*values.values(), row_id))
+        _audit(c, actor, "inventory", row_id, "update_variant_details", old=old, new=values)
+        return sku
 
+@_mongo_api
 def get_product_by_handle(product_handle):
     """Return the first existing inventory row for a product handle (product-level
     content is shared across its variants), or None if the product is new."""
@@ -986,6 +1091,7 @@ def get_product_by_handle(product_handle):
 
 # ── Shopify taxonomy (synced leaf categories for the dropdown) ──────────────────
 
+@_mongo_api
 def replace_taxonomy(rows):
     """Replace the stored Shopify taxonomy leaves with a fresh sync."""
     with get_conn() as c:
@@ -995,15 +1101,18 @@ def replace_taxonomy(rows):
             [(r["gid"], r["name"], r["full_name"]) for r in rows if r.get("gid")],
         )
 
+@_mongo_api
 def list_taxonomy_leaves():
     with get_conn() as c:
         return [dict(r) for r in c.execute(
             "SELECT gid,name,full_name FROM taxonomy_categories ORDER BY name COLLATE NOCASE")]
 
+@_mongo_api
 def taxonomy_count():
     with get_conn() as c:
         return c.execute("SELECT COUNT(*) FROM taxonomy_categories").fetchone()[0]
 
+@_mongo_api
 def search_taxonomy(query, limit=50):
     """Server-side search of stored Shopify leaf categories by name or full path.
     Returns up to `limit` matches, leaf-name matches first."""
@@ -1020,6 +1129,7 @@ def search_taxonomy(query, limit=50):
             "LIMIT ?",
             (like, like, starts, limit))]
 
+@_mongo_api
 def update_inventory(row_id, changes, actor):
     with get_conn() as c:
         row = c.execute("SELECT * FROM inventory WHERE id=?", (row_id,)).fetchone()
@@ -1066,6 +1176,7 @@ def update_inventory(row_id, changes, actor):
         _audit(c, actor, "inventory", row_id, "update", old=old, new=changes)
 
 
+@_mongo_api
 def update_product_content(row_ids, changes, actor):
     """Update product-level content shared across every variant of a product.
 
@@ -1073,6 +1184,8 @@ def update_product_content(row_ids, changes, actor):
     source URL are the same for all variants, so they are written to every
     inventory row that belongs to the product.
     """
+    if not str(changes.get("model_name") or "").strip():
+        raise ValueError("Model name is required.")
     if not row_ids:
         return
     # When specifications are edited, re-derive weight & packed dimensions from them.
@@ -1122,6 +1235,7 @@ def update_product_content(row_ids, changes, actor):
 
 # ── Audit ─────────────────────────────────────────────────────────────────────
 
+@_mongo_api
 def audit_rows(limit=100, offset=0):
     with get_conn() as c:
         total = c.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
@@ -1135,6 +1249,7 @@ def audit_rows(limit=100, offset=0):
 
 # ── Bulk import ───────────────────────────────────────────────────────────────
 
+@_mongo_api
 def bulk_add_master(kind, records, actor):
     if kind not in _MASTER_KINDS:
         raise ValueError("Bulk import is not supported for sub-categories (use the form instead).")
@@ -1180,6 +1295,7 @@ def bulk_add_master(kind, records, actor):
     return results
 
 
+@_mongo_api
 def bulk_add_sub_categories(records, actor):
     """Bulk-insert sub-categories from CSV rows {parent, name, code}.
 
@@ -1247,6 +1363,7 @@ def bulk_add_sub_categories(records, actor):
 
 # ── Suggestions ───────────────────────────────────────────────────────────────
 
+@_mongo_api
 def inventory_suggestions(field, query=""):
     """Return distinct item/model names for autocomplete.
     When query is empty, returns all values (for client-side filtering).
@@ -1268,6 +1385,7 @@ def inventory_suggestions(field, query=""):
             f"ORDER BY {field} COLLATE NOCASE LIMIT 200"
         ).fetchall()]
 
+@_mongo_api
 def sku_exists(sku):
     with get_conn() as c:
         return c.execute(
@@ -1275,18 +1393,26 @@ def sku_exists(sku):
         ).fetchone() is not None
 
 
+@_mongo_api
 def update_shopify_status(row_ids: list, status: str):
     """Set the Shopify status for the given rows (used for 'failed'). Successful
     syncs go through mark_synced(), which also advances shopify_synced_qty."""
     if not row_ids:
         return
     with get_conn() as c:
-        c.executemany(
-            "UPDATE inventory SET shopify_status=?, shopify_pushed_at=? WHERE id=?",
-            [(status, now(), rid) for rid in row_ids],
-        )
+        if status == "synced":
+            c.executemany(
+                "UPDATE inventory SET shopify_status=?, shopify_pushed_at=?,shopify_previous_sku=NULL WHERE id=?",
+                [(status, now(), rid) for rid in row_ids],
+            )
+        else:
+            c.executemany(
+                "UPDATE inventory SET shopify_status=?, shopify_pushed_at=? WHERE id=?",
+                [(status, now(), rid) for rid in row_ids],
+            )
 
 
+@_mongo_api
 def mark_synced(id_to_qty: dict):
     """Mark rows synced and advance shopify_synced_qty to the quantity that was
     actually pushed (snapshotted at push time), so future top-ups push only the
@@ -1296,6 +1422,6 @@ def mark_synced(id_to_qty: dict):
     with get_conn() as c:
         c.executemany(
             "UPDATE inventory SET shopify_status='synced', shopify_pushed_at=?, "
-            "shopify_synced_qty=? WHERE id=?",
+            "shopify_synced_qty=?,shopify_previous_sku=NULL WHERE id=?",
             [(now(), int(q), int(rid)) for rid, q in id_to_qty.items()],
         )

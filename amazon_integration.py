@@ -8,6 +8,7 @@ import logging
 import subprocess
 import sys
 import concurrent.futures
+import threading
 
 import pandas as pd
 
@@ -425,6 +426,10 @@ async def get_spec(page):
 # --------------------------------------------------
 
 
+_AMAZON_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="amazon-scrape")
+_AMAZON_FUTURE = None
+_AMAZON_LOCK = threading.Lock()
+
 def fetch_amazon_product(product_url, proxy_api_key=None):
     """Run the async scraper in an isolated worker thread with its own event loop.
 
@@ -439,8 +444,17 @@ def fetch_amazon_product(product_url, proxy_api_key=None):
         finally:
             loop.close()
 
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(_run)
+    global _AMAZON_FUTURE
+    with _AMAZON_LOCK:
+        if _AMAZON_FUTURE is not None and not _AMAZON_FUTURE.done():
+            return {
+                "asin": "", "url": product_url, "title": "", "price": "", "rating": "",
+                "reviews": "", "availability": "", "description": "", "amazon_about_this_item": "",
+                "specifications": {}, "images": [],
+                "error": "A previous Amazon request is still running. Wait for it to finish before starting another.",
+            }
+        future = _AMAZON_EXECUTOR.submit(_run)
+        _AMAZON_FUTURE = future
     try:
         return future.result(timeout=60)
     except concurrent.futures.TimeoutError:
@@ -453,6 +467,9 @@ def fetch_amazon_product(product_url, proxy_api_key=None):
             "error": "Fetch timed out after 60 seconds. Amazon may be blocking this request, or Playwright/Chromium is unresponsive. Try adding a ScraperAPI key in Streamlit secrets.",
         }
     finally:
-        # Do NOT wait — if Playwright is hung the thread never finishes.
-        # Abandon it so the caller gets a response within the timeout.
-        executor.shutdown(wait=False)
+        # Reuse one bounded worker. A hung Playwright call cannot create another
+        # thread/process per retry; later requests fail fast until it exits.
+        if future.done():
+            with _AMAZON_LOCK:
+                if _AMAZON_FUTURE is future:
+                    _AMAZON_FUTURE = None

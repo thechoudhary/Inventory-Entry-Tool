@@ -7,16 +7,17 @@ import io as _io
 import os
 import uuid
 import hashlib
-# Streamlit may rerun this script while retaining imported modules in
-# sys.modules. Reload the local database module so newly added helpers are
-# available on reruns and after an in-place app update.
+import time
+# Reload the local API so code edits are picked up on reruns. The Mongo client
+# itself lives in mongo_runtime.py, outside the reloaded module, and is reused.
 import importlib
 import db as _db_module
 importlib.reload(_db_module)
 from db import (
     init_db, authenticate, create_user, list_users, set_user_active,
     list_master, add_master, bulk_add_master, bulk_add_sub_categories, update_master,
-    list_inventory, preview_variants, save_inventory_variants,
+    list_inventory, inventory_page, inventory_browser, inventory_filter_options, inventory_for_products,
+    dashboard_inventory, dashboard_summary, preview_variants, preview_variants_batch, save_inventory_variants,
     update_inventory, update_variant_details, get_inventory_by_id, get_product_by_handle, audit_rows,
     change_password, admin_count, deactivate_master, inventory_suggestions,
     list_sub_categories, update_shopify_status, update_product_content, mark_synced,
@@ -68,7 +69,14 @@ def _seed_admin_once(selected_backend):
     try:
         sec = st.secrets.get("admin", {})
         username, password = sec.get("username", ""), sec.get("password", "")
-        if username and password and admin_count() == 0:
+        if selected_backend == "mongodb":
+            # Use a targeted count rather than opening a full inventory query.
+            has_admin = _db_module._mongo_database()["users"].count_documents(
+                {"role": "admin", "active": 1}, limit=1
+            ) > 0
+        else:
+            has_admin = admin_count() > 0
+        if username and password and not has_admin:
             from db import create_initial_admin
             create_initial_admin(username, password)
     except Exception:
@@ -188,12 +196,22 @@ def _cached_taxonomy_count():
     return taxonomy_count()
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_dashboard_summary(username):
+    return dashboard_summary(username)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_inventory_filter_options():
+    return inventory_filter_options()
+
+
 def _clear_add_inventory_caches():
     _cached_master.clear()
     _cached_sub_categories.clear()
     _cached_inventory_suggestions.clear()
     _cached_taxonomy_count.clear()
-    _taxonomy_options.clear()
+    _cached_inventory_filter_options.clear()
 
 def option_labels(rows): return ["Select"] + [r["name"] for r in rows]
 
@@ -220,23 +238,8 @@ def _sync_taxonomy_from_dataset():
     leaves = [{"gid": c["id"], "name": c["name"], "full_name": c["full_name"]}
               for c in allcats if not c.get("children")]
     replace_taxonomy(leaves)
-    _taxonomy_options.clear()
     _cached_taxonomy_count.clear()
     return len(leaves)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def _taxonomy_options(_taxonomy_revision=None):
-    """Cached dropdown options for the Shopify category field — ONE entry per
-    unique last-node name. Returns (names_sorted, {name: (gid, full_name)}).
-    Duplicate leaf names collapse to the shortest (most general) full path."""
-    best = {}
-    for l in list_taxonomy_leaves():
-        n = l["name"]
-        if n not in best or len(l["full_name"]) < len(best[n][1]):
-            best[n] = (l["gid"], l["full_name"])
-    names = sorted(best.keys(), key=str.casefold)
-    return names, best
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -578,6 +581,8 @@ def _shopify_push_ui(push_rows):
             st.error("Shopify credentials not configured. Add `[shopify]` store + client_id + client_secret to Streamlit secrets.")
             return {"synced_qty_by_id": {}, "synced_status_only_ids": [], "failed_ids": list(sku_to_id.values())}
         client = ShopifyClient(_sh_store, access_token=_sh_token, client_id=_sh_client_id, client_secret=_sh_secret)
+        # One push occupies the synchronous Streamlit request for at most three minutes.
+        client._operation_deadline = time.monotonic() + 180
 
         # Locally-uploaded images live at http://localhost:.../static/uploads/… which
         # Shopify's servers can't fetch. At push time, upload their bytes to Shopify's
@@ -642,6 +647,10 @@ def _shopify_push_ui(push_rows):
         prog = st.progress(0)
         results, errors = [], []
         for idx, group in enumerate(group_list):
+            if time.monotonic() >= client._operation_deadline:
+                errors.extend({"skus": str(r.get("sku", "?")), "error": "Push time budget reached; retry this product.", "group": [r]}
+                              for pending in group_list[idx:] for r in pending)
+                break
             try:
                 res = client.upsert_product_group(group, alt_overrides=alt_overrides)
                 results.append(res)
@@ -763,8 +772,6 @@ with st.sidebar:
 # ── Dashboard ────────────────────────────────────────────────────────────────
 if page == "Dashboard":
     page_header("Dashboard", "Overview of your inventory.")
-    inv = list_inventory()
-    df  = pd.DataFrame(inv)
 
     # Admins can scope the dashboard to one inventory creator. Standard users
     # only see their own report when using the dashboard.
@@ -776,36 +783,22 @@ if page == "Dashboard":
     else:
         report_user = str(user.get("username", ""))
 
-    report_df = df
-    if not df.empty and report_user != "All users" and "created_by" in df.columns:
-        report_df = df[df["created_by"].fillna("").astype(str) == report_user]
-
-    today_local = pd.Timestamp.now(tz="Asia/Kolkata").date()
-    if not report_df.empty and "created_at" in report_df.columns:
-        created_local = pd.to_datetime(report_df["created_at"], errors="coerce", utc=True).dt.tz_convert("Asia/Kolkata")
-        today_rows = report_df[created_local.dt.date == today_local]
-        product_ids = today_rows.get("product_handle", pd.Series(index=today_rows.index, dtype="object"))
-        product_ids = product_ids.fillna("").astype(str)
-        product_ids = product_ids.where(product_ids.str.strip() != "", "inventory:" + today_rows["id"].astype(str))
-        products_added_today = int(product_ids.nunique())
-    else:
-        products_added_today = 0
+    summary = _cached_dashboard_summary(report_user)
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Inventory Records", len(report_df))
-    c2.metric("Total Units",   int(report_df["quantity"].sum()) if not report_df.empty else 0)
-    c3.metric("Unique SKUs",   report_df["sku"].nunique() if not report_df.empty else 0)
-    c4.metric("Products Added Today", products_added_today)
-    c5.metric("Zero-stock",    int((report_df["quantity"]==0).sum()) if not report_df.empty else 0)
+    c1.metric("Inventory Records", summary["records"])
+    c2.metric("Total Units", summary["units"])
+    c3.metric("Unique SKUs", summary["unique_skus"])
+    c4.metric("Products Added Today", summary["products_today"])
+    c5.metric("Zero-stock", summary["zero_stock"])
 
     sec("RECENT ACTIVITY")
-    if report_df.empty:
+    if not summary["recent"]:
         st.info("No inventory yet. Use **Add Inventory** to create your first item.")
     else:
-        recent = report_df.sort_values("updated_at", ascending=False).head(10)
+        recent = pd.DataFrame(summary["recent"])
         show   = [c for c in ["sku","item_name","brand","sub_category","category","quantity",
-                               "selling_price","created_by","modified_by","updated_at"]
-                  if c in recent.columns]
+                               "selling_price","created_by","modified_by","updated_at"] if c in recent.columns]
         st.dataframe(recent[show], use_container_width=True, hide_index=True, column_config={
             "sku":           st.column_config.TextColumn("SKU"),
             "item_name":     st.column_config.TextColumn("Item Name", width="large"),
@@ -822,10 +815,8 @@ if page == "Dashboard":
 
 # ── Inventory ────────────────────────────────────────────────────────────────
 elif page == "Inventory":
-    page_header("Inventory", "Search, filter and manage all stock records.")
+    page_header("Inventory", "Search, filter and manage inventory records.")
 
-    # Handle a push triggered from the Products tab BEFORE loading inventory,
-    # so the table reflects the updated Shopify status.
     if st.session_state.get("inv_push_rows"):
         _push_rows = st.session_state.pop("inv_push_rows")
         _status = _shopify_push_ui(_push_rows)
@@ -836,467 +827,296 @@ elif page == "Inventory":
         if _status["failed_ids"]:
             update_shopify_status(_status["failed_ids"], "failed")
 
-    inv = list_inventory()
-    df  = pd.DataFrame(inv)
+    opts = _cached_inventory_filter_options()
+    categories = [r["name"] for r in _cached_master("categories")]
+    subcategories = [r["name"] for r in _cached_sub_categories(None)]
+    brands = [r["name"] for r in _cached_master("brands")]
+    grades = [r["name"] for r in _cached_master("grades")]
+    sec("SEARCH & FILTER")
+    search = st.text_input("Search", placeholder="Starts with SKU, item name or model", key="inv_search",
+                           on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0))
+    f1, f2, f3, f4, f5 = st.columns(5)
+    category = f1.selectbox("Category", ["All"] + categories, key="inv_category",
+                            on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0))
+    sub_cat = f2.selectbox("Sub-Category", ["All"] + subcategories, key="inv_subcategory",
+                           on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0))
+    brand = f3.selectbox("Brand", ["All"] + brands, key="inv_brand",
+                         on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0))
+    grade = f4.selectbox("Grade", ["All"] + grades, key="inv_grade",
+                         on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0))
+    colour = f5.selectbox("Colour", ["All"] + opts["colours"], key="inv_colour",
+                           on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0))
+    g1, g2, g3 = st.columns(3)
+    product_id = g1.text_input("Product ID", key="inv_product_id",
+                               on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0)) or "All"
+    created_date = g2.selectbox("Created On", ["All"] + opts["dates"], key="inv_created_date",
+                                on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0))
+    source_url = g3.selectbox("Source URL", ["All", "Has URL", "No URL"], key="inv_source_url",
+                              on_change=lambda: st.session_state.update(inv_prod_page=0, inv_var_page=0))
+    view = st.radio("View", ["Products", "Variants"], horizontal=True, key="inv_view",
+                    help="Choose Variants to edit individual SKU quantities, prices, and lot numbers.")
+    product_status = st.selectbox("Shopify Status", ["All", "✅ Sync", "◐ Modified", "Not Sync"],
+                                  key="inv_product_status", disabled=(view == "Variants"))
+    variant_status = st.selectbox("Variant Shopify Status", ["All", "Synced", "Modified", "Failed", "Not pushed"],
+                                  key="inv_variant_status", disabled=(view == "Products"))
+    filters = {"search": search, "category": category, "sub_category": sub_cat, "brand": brand,
+               "grade": grade, "colour": colour, "product_id": product_id,
+               "created_date": created_date, "source_url": source_url,
+               "shopify_product_status": product_status,
+               "shopify_status": {"Synced": "synced", "Modified": "modified", "Failed": "failed", "Not pushed": "not_pushed"}.get(variant_status)}
+    is_products = view == "Products"
+    # Keep bulk selection scoped to the active filter set; otherwise changing a
+    # filter could leave invisible products selected for a later Shopify push.
+    selection_scope = repr((search, category, sub_cat, brand, grade, colour, product_id,
+                            created_date, source_url, product_status, variant_status, view))
+    if st.session_state.get("inv_selection_scope") != selection_scope:
+        st.session_state["inv_selected_products"] = {}
+        st.session_state["inv_selection_scope"] = selection_scope
+    page_key = "inv_prod_page" if is_products else "inv_var_page"
+    page_no = int(st.session_state.get(page_key, 0))
+    page_rows, total_rows, metrics = inventory_browser(filters, "products" if is_products else "variants", page_no, 25)
+    total_pages = max(1, (total_rows + 24) // 25)
+    if page_no >= total_pages:
+        st.session_state[page_key] = max(0, total_pages - 1)
+        rerun()
 
-    if df.empty:
-        st.info("No inventory records found. Use **Add Inventory** to create your first item.")
-    else:
-        k1,k2,k3,k4 = st.columns(4)
-        k1.metric("Total Records", len(df))
-        k2.metric("Total Units",  int(df["quantity"].sum()))
-        k3.metric("In Stock",     int((df["quantity"]>0).sum()))
-        k4.metric("Out of Stock", int((df["quantity"]==0).sum()))
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Matching Records", metrics["records"])
+    k2.metric("Matching Units", metrics["units"])
+    k3.metric("In Stock", metrics["in_stock"])
+    k4.metric("Out of Stock", metrics["out_stock"])
+    st.caption(f"{total_rows} {'products' if is_products else 'variants'} · page {page_no + 1} of {total_pages}")
 
-        # Stable product id — fall back to item_name for any legacy row without one
-        if "product_handle" not in df.columns:
-            df["product_handle"] = ""
-        df["product_id"] = df["product_handle"].fillna("").replace("", pd.NA)
-        df["product_id"] = df["product_id"].fillna(df["item_name"])
-        # Product-level shopify status (derived from each variant's status):
-        #   ✅ Sync      — every variant synced
-        #   ◐ Modified   — some synced, some new/modified/failed (needs re-push)
-        #   Not Sync     — nothing synced yet
-        def _product_status(series):
-            statuses = [str(x).strip().lower() if pd.notna(x) and str(x).strip() else "" for x in series]
-            n = len(statuses)
-            n_synced = sum(1 for s in statuses if s == "synced")
-            if n and n_synced == n:
-                return "✅ Sync"
-            if n_synced > 0:
-                return "◐ Modified"
-            return "Not Sync"
-        _pstatus = {}
-        for _pid, _g in df.groupby("product_id", sort=False):
-            _pstatus[_pid] = _product_status(_g["shopify_status"])
-        # Created-on date (YYYY-MM-DD) for daily filtering and display
-        df["created_date"] = pd.to_datetime(df["created_at"], errors="coerce").dt.strftime("%Y-%m-%d")
-
-        sec("SEARCH & FILTER")
-        search = st.text_input("Search", placeholder="Search by SKU, item name or model number...", label_visibility="collapsed")
-        f1,f2,f3,f4,f5 = st.columns(5)
-        category  = f1.selectbox("Category",     ["All"] + sorted(df["category"].dropna().unique().tolist()))
-        sub_vals  = sorted(df["sub_category"].dropna().unique().tolist()) if "sub_category" in df.columns else []
-        sub_cat_f = f2.selectbox("Sub-Category", ["All"] + sub_vals)
-        brand     = f3.selectbox("Brand",        ["All"] + sorted(df["brand"].dropna().unique().tolist()))
-        grade     = f4.selectbox("Grade",        ["All"] + sorted(df["grade"].dropna().unique().tolist()))
-        colour    = f5.selectbox("Colour",       ["All"] + sorted(df["colour_code"].dropna().unique().tolist()))
-        g1, g2, g3 = st.columns(3)
-        pid_opts  = sorted(df["product_id"].dropna().unique().tolist())
-        product_f = g1.selectbox("Product ID",     ["All"] + pid_opts)
-        shopify_f = g2.selectbox("Shopify Status", ["All", "✅ Sync", "◐ Modified", "Not Sync"])
-        date_opts = sorted(df["created_date"].dropna().unique().tolist(), reverse=True)
-        created_f = g3.selectbox("Created On", ["All"] + date_opts)
-
-        filtered = df.copy()
-        if search:
-            mask = filtered[["sku","item_name","model_name"]].fillna("").astype(str).apply(
-                lambda col: col.str.contains(search, case=False, regex=False)).any(axis=1)
-            filtered = filtered[mask]
-        for _col, _val in [("category",category),("sub_category",sub_cat_f),
-                            ("brand",brand),("grade",grade),("colour_code",colour),
-                            ("product_id",product_f),("created_date",created_f)]:
-            if _val != "All" and _col in filtered.columns:
-                filtered = filtered[filtered[_col].fillna("") == _val]
-        if shopify_f != "All":
-            _want = {pid for pid, s in _pstatus.items() if s == shopify_f}
-            filtered = filtered[filtered["product_id"].isin(_want)]
-
-        display_df = filtered.copy()
-        display_df["Status"] = display_df["quantity"].apply(
-            lambda q: "Out of Stock" if q==0 else ("Low Stock" if q<=3 else "In Stock"))
-
-        st.markdown(f'<div class="filter-count">{len(filtered)} variant{"s" if len(filtered)!=1 else ""} found</div>',
-                    unsafe_allow_html=True)
-
-        tab_prod, tab_var = st.tabs(["📦  Products", "🎨  Variants"])
-
-        # ── Product view — one row per product (product-level fields) ──────────
-        with tab_prod:
-            def _agg_status(s):
-                return _product_status(pd.Series(list(s)))
-
-            def _s(v):
-                return "" if v is None or (isinstance(v, float) and pd.isna(v)) else v
-
-            prod_groups = []
-            for pid, g in display_df.groupby("product_id", sort=False):
-                first = g.iloc[0]
-                try:
-                    _imgs = json.loads(first.get("images_json") or "[]")
-                    if not isinstance(_imgs, list): _imgs = []
-                except Exception:
-                    _imgs = []
-                try:
-                    _specs = json.loads(first.get("specifications_json") or "{}")
-                    _specs_str = json.dumps(_specs, ensure_ascii=False) if _specs else ""
-                except Exception:
-                    _specs_str = ""
-                prod_groups.append({
-                    "product_id":     pid,
-                    "item_name":      _s(first.get("item_name")),
-                    "model_name":     _s(first.get("model_name")),
-                    "brand":          _s(first.get("brand")),
-                    "category":       _s(first.get("category")),
-                    "sub_category":   _s(first.get("sub_category")),
-                    "capacity":       first.get("capacity"),
-                    "capacity_unit":  _s(first.get("capacity_unit")),
-                    "variants":       len(g),
-                    "total_qty":      int(g["quantity"].sum()),
-                    "Shopify Status": _agg_status(g.get("shopify_status", pd.Series(dtype=str)).tolist()),
-                    "created_date":   _s(first.get("created_date")),
-                    "cover_image":    _imgs[0] if _imgs else "",
-                    "image_count":    len(_imgs),
-                    "description":    _s(first.get("description")),
-                    "about":          _s(first.get("amazon_about_this_item")),
-                    "whats_in_box":   _s(first.get("whats_in_the_box")),
-                    "specs":          _specs_str,
-                    "amazon_asin":    _s(first.get("amazon_asin")),
-                    "amazon_title":   _s(first.get("amazon_title")),
-                    "amazon_price":   _s(first.get("amazon_price")),
-                    "amazon_rating":  _s(first.get("amazon_rating")),
-                    "amazon_reviews": _s(first.get("amazon_reviews")),
-                    "amazon_availability": _s(first.get("amazon_availability")),
-                    "weight_grams":   first.get("weight_grams"),
-                    "weight_unit":    _s(first.get("weight_unit")),
-                    "packed_length":  first.get("packed_length"),
-                    "packed_width":   first.get("packed_width"),
-                    "packed_height":  first.get("packed_height"),
-                    "source_url":     _s(first.get("source_url")),
-                })
-            # Preserve the product table schema when filters match no rows.
-            # Without explicit columns, DataFrame([]) has no product_id and
-            # pagination crashes while reading page_slice["product_id"].
-            prod_df = pd.DataFrame(prod_groups, columns=[
-                "product_id", "item_name", "model_name", "brand", "category",
-                "sub_category", "capacity", "capacity_unit", "variants", "total_qty",
-                "Shopify Status", "created_date", "cover_image", "image_count",
-                "description", "about", "whats_in_box", "specs", "amazon_asin",
-                "amazon_title", "amazon_price", "amazon_rating", "amazon_reviews",
-                "amazon_availability", "weight_grams", "weight_unit", "packed_length",
-                "packed_width", "packed_height", "source_url",
-            ])
-
-            # Persist product selection across pagination
-            sel_set = st.session_state.setdefault("inv_sel_products", set())
-            # Drop any stale ids no longer in the current filtered set
-            _valid_ids = set(prod_df["product_id"]) if not prod_df.empty else set()
-            sel_set &= _valid_ids
-
-            PER_PAGE = 10
-            total_products = len(prod_df)
-            total_pages = max(1, (total_products + PER_PAGE - 1) // PER_PAGE)
-            page_no = st.session_state.get("inv_prod_page", 0)
-            page_no = max(0, min(page_no, total_pages - 1))
-            st.session_state["inv_prod_page"] = page_no
-
-            # Reserve the top row for the Push button so it reflects the live
-            # selection (filled AFTER the editor updates the selection set).
-            push_area = st.container()
-
-            st.caption(f"{total_products} product{'s' if total_products != 1 else ''} · "
-                       f"page {page_no + 1} of {total_pages}")
-
-            page_slice = prod_df.iloc[page_no * PER_PAGE:(page_no + 1) * PER_PAGE]
-            page_pids  = page_slice["product_id"].tolist()
-
-            # Bumping this nonce gives the editor a fresh key so a programmatic
-            # select-all / clear is reflected instead of the widget's cached edits.
-            _ed_nonce = st.session_state.get("inv_prod_editor_nonce", 0)
-            sa1, sa2, _sa3 = st.columns([1.3, 1.3, 4])
-            with sa1:
-                if st.button("☑ Select all on page", use_container_width=True, key="inv_sel_all"):
-                    sel_set.update(page_pids)
-                    st.session_state["inv_sel_products"] = sel_set
-                    st.session_state["inv_prod_editor_nonce"] = _ed_nonce + 1
-                    rerun()
-            with sa2:
-                if st.button("☐ Clear selection", use_container_width=True, key="inv_sel_clear"):
-                    sel_set.clear()
-                    st.session_state["inv_sel_products"] = sel_set
-                    st.session_state["inv_prod_editor_nonce"] = _ed_nonce + 1
-                    rerun()
-
-            page_df = page_slice.copy()
-            page_df.insert(
-                0,
-                "Select",
-                pd.Series(
-                    [pid in sel_set for pid in page_df["product_id"]],
-                    index=page_df.index,
-                    dtype="bool",
-                ),
-            )
-
-            edited_prod = st.data_editor(
-                page_df, use_container_width=True, hide_index=True,
-                key=f"inv_prod_editor_{page_no}_{_ed_nonce}",
-                column_config={
-                    "Select":        st.column_config.CheckboxColumn("Select", default=False),
-                    "product_id":    st.column_config.TextColumn("Product ID", width="medium", disabled=True),
-                    "item_name":     st.column_config.TextColumn("Item Name", width="large", disabled=True),
-                    "model_name":    st.column_config.TextColumn("Model", disabled=True),
-                    "brand":         st.column_config.TextColumn("Brand", disabled=True),
-                    "category":      st.column_config.TextColumn("Category", disabled=True),
-                    "sub_category":  st.column_config.TextColumn("Sub-Category", disabled=True),
-                    "capacity":      st.column_config.NumberColumn("Capacity", disabled=True),
-                    "capacity_unit": st.column_config.TextColumn("Unit", disabled=True),
-                    "variants":      st.column_config.NumberColumn("Variants", format="%d", width="small", disabled=True),
-                    "total_qty":     st.column_config.NumberColumn("Total Qty", format="%d", width="small", disabled=True),
-                    "Shopify Status":st.column_config.TextColumn("Shopify Status", disabled=True),
-                    "created_date":  st.column_config.TextColumn("Created On", width="small", disabled=True),
-                    "cover_image":   st.column_config.ImageColumn("Cover"),
-                    "image_count":   st.column_config.NumberColumn("# Imgs", format="%d", width="small", disabled=True),
-                    "description":   st.column_config.TextColumn("Description", width="large", disabled=True),
-                    "about":         st.column_config.TextColumn("About this item", width="large", disabled=True),
-                    "whats_in_box":  st.column_config.TextColumn("What's in box", width="medium", disabled=True),
-                    "specs":         st.column_config.TextColumn("Specifications (JSON)", width="large", disabled=True),
-                    "amazon_asin":   st.column_config.TextColumn("ASIN", disabled=True),
-                    "amazon_title":  st.column_config.TextColumn("Amazon Title", width="large", disabled=True),
-                    "amazon_price":  st.column_config.TextColumn("Amazon Price", disabled=True),
-                    "amazon_rating": st.column_config.TextColumn("Rating", disabled=True),
-                    "amazon_reviews":st.column_config.TextColumn("Reviews", disabled=True),
-                    "amazon_availability": st.column_config.TextColumn("Availability", disabled=True),
-                    "weight_grams":  st.column_config.NumberColumn("Weight (g)", disabled=True),
-                    "weight_unit":   st.column_config.TextColumn("Wt Unit", disabled=True),
-                    "packed_length": st.column_config.NumberColumn("Pack L", disabled=True),
-                    "packed_width":  st.column_config.NumberColumn("Pack W", disabled=True),
-                    "packed_height": st.column_config.NumberColumn("Pack H", disabled=True),
-                    "source_url":    st.column_config.LinkColumn("Source URL", disabled=True),
-                },
-                column_order=["Select", "Shopify Status", "product_id", "item_name", "model_name",
-                              "brand", "category", "sub_category", "capacity", "capacity_unit",
-                              "variants", "total_qty", "created_date", "cover_image", "image_count",
-                              "description", "about", "whats_in_box", "specs",
-                              "amazon_asin", "amazon_title", "amazon_price", "amazon_rating",
-                              "amazon_reviews", "amazon_availability",
-                              "weight_grams", "weight_unit", "packed_length", "packed_width",
-                              "packed_height", "source_url"],
-            )
-
-            # Merge this page's checkbox state back into the persistent selection
-            for _, _r in edited_prod.iterrows():
-                if _r["Select"]:
-                    sel_set.add(_r["product_id"])
-                else:
-                    sel_set.discard(_r["product_id"])
-            st.session_state["inv_sel_products"] = sel_set
-
-            # ── Push to Shopify + Exports (top row, below filters) ────────────
-            with push_area:
-                pc1, pc2, pc3, pc4 = st.columns([1.5, 1, 1, 1.3])
-                with pc1:
-                    n_sel = len(sel_set)
-                    push_label = f"🚀 Push to Shopify ({n_sel})" if n_sel else "🚀 Push to Shopify"
-                    if st.button(push_label, type="primary", disabled=(n_sel == 0),
-                                 use_container_width=True, key="inv_push_btn"):
-                        # Gather the FULL variant set of each selected product from the
-                        # unfiltered df — productSet upserts the whole product, so a
-                        # partial set would drop the omitted variants on Shopify.
-                        push_rows = df[df["product_id"].isin(sel_set)].to_dict(orient="records")
-                        st.session_state["inv_push_rows"] = push_rows
-                        rerun()
-                with pc2:
-                    st.download_button("⬇ CSV", filtered.to_csv(index=False).encode("utf-8"),
-                                       "inventory_export.csv", "text/csv",
-                                       use_container_width=True, key="inv_dl_csv")
-                with pc3:
-                    _buf = _io.BytesIO()
-                    filtered.to_excel(_buf, index=False, engine="openpyxl")
-                    st.download_button("⬇ Excel", _buf.getvalue(), "inventory_export.xlsx",
-                                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                       use_container_width=True, key="inv_dl_xlsx")
-                with pc4:
-                    _shop_df = build_shopify_rows(filtered.to_dict(orient="records"))
-                    st.download_button("⬇ Shopify CSV", _shop_df.to_csv(index=False).encode("utf-8"),
-                                       "shopify_import.csv", "text/csv",
-                                       use_container_width=True, key="inv_dl_shopify")
-                st.caption(f"{n_sel} product(s) selected" if n_sel
-                           else "Tick products below, then Push to Shopify.")
-
-            # ── Pagination controls ───────────────────────────────────────────
-            if total_pages > 1:
-                nav_prev, nav_mid, nav_next = st.columns([1, 3, 1])
-                with nav_prev:
-                    if page_no > 0 and st.button("← Previous", key="inv_prod_prev"):
-                        st.session_state["inv_prod_page"] = page_no - 1
-                        rerun()
-                with nav_next:
-                    if page_no < total_pages - 1 and st.button("Next →", key="inv_prod_next"):
-                        st.session_state["inv_prod_page"] = page_no + 1
-                        rerun()
-
-        # ── Variant view — one row per SKU (variant-level fields) ──────────────
-        with tab_var:
-            def _colours(v):
-                try:
-                    cs = json.loads(v or "[]")
-                    return ", ".join(cs) if isinstance(cs, list) else ""
-                except Exception:
-                    return ""
-            var_src = display_df.copy()
-            var_src["colours"] = var_src.get("colours_json", pd.Series([""] * len(var_src))).apply(_colours)
-            # DatetimeColumn needs real datetimes, not ISO strings, or it renders blank.
-            if "shopify_pushed_at" in var_src.columns:
-                var_src["shopify_pushed_at"] = pd.to_datetime(var_src["shopify_pushed_at"], errors="coerce")
-            _vstate = {"synced": "✅ Sync", "modified": "◐ Modified", "failed": "❌ Failed"}
-            var_src["shopify_state"] = var_src["shopify_status"].apply(
-                lambda s: _vstate.get(str(s).strip().lower(), "Not started") if pd.notna(s) and str(s).strip() else "Not started")
-            VAR_COLS = ["product_id","sku","grade","colours","colour_code","Status","quantity",
-                        "mrp","purchase_price","selling_price","osp","lot_number","variant_image",
-                        "shopify_state","shopify_pushed_at","created_date","created_by",
-                        "modified_by","updated_at"]
-            var_df = var_src[[c for c in VAR_COLS if c in var_src.columns]]
-            st.caption(f"{len(var_df)} variant{'s' if len(var_df)!=1 else ''}")
-            st.dataframe(var_df, use_container_width=True, hide_index=True, column_config={
-                "product_id":     st.column_config.TextColumn("Product ID", width="medium"),
-                "sku":            st.column_config.TextColumn("Variant SKU", width="medium"),
-                "grade":          st.column_config.TextColumn("Grade"),
-                "colours":        st.column_config.TextColumn("Colours"),
-                "colour_code":    st.column_config.TextColumn("Colour Code"),
-                "Status":         st.column_config.TextColumn("Stock Status"),
-                "quantity":       st.column_config.NumberColumn("Qty", format="%d", width="small"),
-                "mrp":            st.column_config.NumberColumn("MRP (₹)", format="%.0f"),
-                "purchase_price": st.column_config.NumberColumn("Purchase (₹)", format="%.0f"),
-                "selling_price":  st.column_config.NumberColumn("Sell Price (₹)", format="%.0f"),
-                "osp":            st.column_config.NumberColumn("OSP (₹)", format="%.0f"),
-                "lot_number":     st.column_config.TextColumn("LOT"),
-                "variant_image":  st.column_config.ImageColumn("Variant Img"),
-                "shopify_state":  st.column_config.TextColumn("Shopify Status"),
-                "shopify_pushed_at": st.column_config.DatetimeColumn("Pushed At", format="DD MMM YYYY, HH:mm"),
-                "created_date":   st.column_config.TextColumn("Created On", width="small"),
-                "created_by":     st.column_config.TextColumn("Created By"),
-                "modified_by":    st.column_config.TextColumn("Modified By"),
-                "updated_at":     st.column_config.DatetimeColumn("Last Updated", format="DD MMM YYYY"),
-            })
-
-            st.markdown("#### Edit variant details")
-            _variant_rows = var_src.to_dict("records")
-            _variant_labels = [f"{r.get('sku','')} · {r.get('grade') or 'No grade'} · {_colours(r.get('colours_json')) or 'No colour'} (ID {r['id']})" for r in _variant_rows]
-            _variant_by_label = dict(zip(_variant_labels, _variant_rows))
-            if not _variant_labels:
-                st.info("No variants match the current search and filters.")
+    if not page_rows:
+        st.info("No inventory records match these filters.")
+    elif is_products:
+        selection = st.session_state.setdefault("inv_selected_products", {})
+        page_data = []
+        source_by_product = {row["product_id"]: row for row in page_rows}
+        for row in page_rows:
+            page_data.append({"Select": row["product_id"] in selection, "product_id": row["product_id"],
+                "item_name": row.get("item_name", ""), "model_name": row.get("model_name", ""),
+                "brand": row.get("brand", ""), "category": row.get("category", ""),
+                "sub_category": row.get("sub_category", ""), "variants": row.get("variants", 0),
+                "total_qty": row.get("total_qty", 0), "Shopify Status": row.get("product_status", "Not Sync")})
+        edited = st.data_editor(pd.DataFrame(page_data), hide_index=True, use_container_width=True,
+            key=f"inv_products_{page_no}_{hash(str(filters))}", column_config={
+                "Select": st.column_config.CheckboxColumn("Select"),
+                "product_id": st.column_config.TextColumn("Product ID", disabled=True),
+                "item_name": st.column_config.TextColumn("Item", disabled=True),
+                "model_name": st.column_config.TextColumn("Model", disabled=True),
+                "brand": st.column_config.TextColumn("Brand", disabled=True),
+                "category": st.column_config.TextColumn("Category", disabled=True),
+                "sub_category": st.column_config.TextColumn("Sub-Category", disabled=True),
+                "variants": st.column_config.NumberColumn("Variants", disabled=True),
+                "total_qty": st.column_config.NumberColumn("Total Qty", disabled=True),
+                "Shopify Status": st.column_config.TextColumn("Shopify Status", disabled=True)})
+        for row in page_data:
+            key = row["product_id"]
+            chosen = bool(edited.loc[edited["product_id"] == key, "Select"].iloc[0])
+            if chosen:
+                source = source_by_product[key]
+                selection[key] = {"handle": source.get("product_handle"), "name": source.get("item_name"), "id": source.get("id")}
             else:
-                _picked = st.selectbox("Variant", _variant_labels, key="inv_edit_variant_select")
-                _vr = _variant_by_label[_picked]
-                def _num_or_zero(value):
-                    return int(value) if pd.notna(value) and value is not None else 0
-                def _money_or_zero(value):
-                    return float(value) if pd.notna(value) and value is not None else 0.0
-                with st.form(f"edit_variant_{_vr['id']}"):
-                    st.caption(f"Editing SKU `{_vr.get('sku','')}`. Changes apply only to this variant.")
-                    _e1, _e2, _e3 = st.columns(3)
-                    _qty = _e1.number_input("Quantity", min_value=0, step=1, value=_num_or_zero(_vr.get("quantity")))
-                    _mrp = _e2.number_input("MRP (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("mrp")))
-                    _purchase = _e3.number_input("Purchase price (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("purchase_price")))
-                    _e4, _e5, _e6 = st.columns(3)
-                    _selling = _e4.number_input("Selling price (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("selling_price")))
-                    _osp = _e5.number_input("OSP (₹)", min_value=0.0, step=100.0, value=_money_or_zero(_vr.get("osp")))
-                    _lot = _e6.text_input("Lot number", value=str(_vr.get("lot_number") or ""))
-                    _variant_image = st.text_input("Variant image URL", value=str(_vr.get("variant_image") or ""))
-                    _save_variant = st.form_submit_button("Save variant details", type="primary")
-                if _save_variant:
-                    try:
-                        update_variant_details(int(_vr["id"]), {
-                            "quantity": int(_qty), "mrp": _mrp or None, "purchase_price": _purchase or None,
-                            "selling_price": _selling or None, "osp": _osp or None, "lot_number": _lot.strip() or None,
-                            "variant_image": _variant_image.strip(),
-                        }, user)
-                        st.success("Variant details updated.")
-                        rerun()
-                    except Exception as e:
-                        st.error(str(e))
-
-        if is_admin():
-            sec("EDIT PRODUCT CONTENT")
-            sel_ids = st.session_state.get("inv_sel_products", set())
-            if len(sel_ids) == 0:
-                st.info("Tick exactly **one** product in the table above to edit its content here. "
-                        "(Tick several only when you want to push them together.)")
-            elif len(sel_ids) > 1:
-                st.info(f"**{len(sel_ids)} products selected** — you can push them all to Shopify, "
-                        "but content is edited one product at a time. "
-                        "Leave just one ticked to edit it here.")
-            else:
-                sel_pid = next(iter(sel_ids))
-                grp     = df[df["product_id"] == sel_pid]
-                if grp.empty:
-                    st.info("Selected product is not in the current view.")
-                else:
-                    rep       = grp.iloc[0].to_dict()
-                    row_ids   = [int(x) for x in grp["id"].tolist()]
-                    # Locked once ANY variant is on Shopify (Sync or Modified).
-                    is_synced = _pstatus.get(sel_pid) != "Not Sync"
-
-                    st.markdown(f"**Editing:** `{sel_pid}` — {rep.get('item_name','')}")
-                    if is_synced:
-                        st.warning("🔒 This product already has variants on Shopify — content is locked. "
-                                   "Only products with no synced variants can be edited.")
-                    else:
-                        st.caption(f"Content is shared across {len(row_ids)} variant(s) of this product.")
-
-                    def _clean(v):
-                        return "" if v is None or (isinstance(v, float) and pd.isna(v)) else v
-
-                    with st.form("edit_product_content"):
-                        pb1, pb2, pb3 = st.columns([2, 1, 1])
-                        ed_model = pb1.text_input("Model name", _clean(rep.get("model_name")),
-                                                  disabled=is_synced)
-                        _cap_val = rep.get("capacity")
-                        ed_cap   = pb2.number_input("Capacity", min_value=0.0, step=0.1,
-                                                    value=float(_cap_val) if pd.notna(_cap_val) and _cap_val else 0.0,
-                                                    disabled=is_synced)
-                        _unit_opts2 = ["Select","L","mL","kg","g","GB","TB","W","kW","Ah","mAh","pieces","other"]
-                        _cur_unit   = _clean(rep.get("capacity_unit")) or "Select"
-                        ed_unit  = pb3.selectbox("Unit", _unit_opts2,
-                                                 index=_unit_opts2.index(_cur_unit) if _cur_unit in _unit_opts2 else 0,
-                                                 disabled=is_synced)
-                        ed_desc  = st.text_area("Description", _clean(rep.get("description")),
-                                                height=140, disabled=is_synced)
-                        ed_about = st.text_area("About this item", _clean(rep.get("amazon_about_this_item")),
-                                                height=120, disabled=is_synced)
-                        ed_witb  = st.text_area("What's inside the box", _clean(rep.get("whats_in_the_box")),
-                                                height=90, disabled=is_synced)
+                selection.pop(key, None)
+        st.session_state["inv_selected_products"] = selection
+        c1, c2, c3 = st.columns([1.4, 1, 1.6])
+        if c1.button(f"🚀 Push selected ({len(selection)})", disabled=not selection, key="inv_push_selected"):
+            handles = [v["handle"] for v in selection.values() if v.get("handle")]
+            names = [v["name"] for v in selection.values() if not v.get("handle")]
+            ids = [v["id"] for v in selection.values() if v.get("id")]
+            st.session_state["inv_push_rows"] = inventory_for_products(handles, ids, names)
+            rerun()
+        c2.caption("Select products on any page; push loads all their variants.")
+        with st.expander("Edit product content"):
+            if page_rows:
+                edit_pid = st.selectbox("Product", [r["product_id"] for r in page_rows], key=f"inv_edit_pid_{page_no}")
+                selected_product = next(r for r in page_rows if r["product_id"] == edit_pid)
+                full_product = inventory_for_products(
+                    [selected_product["product_handle"]] if selected_product.get("product_handle") else [],
+                    [selected_product["id"]] if selected_product.get("id") else [],
+                    [] if selected_product.get("product_handle") else [selected_product.get("item_name", "")])
+                if full_product:
+                    rep = full_product[0]
+                    locked = selected_product.get("product_status") != "Not Sync"
+                    if locked:
+                        st.info("Content is locked because this product already has a Shopify variant.")
+                    with st.form(f"inv_content_form_{rep['id']}"):
+                        a, b, c = st.columns([2, 1, 1])
+                        edit_model = a.text_input("Model name *", rep.get("model_name") or "", disabled=locked)
+                        edit_capacity = b.number_input("Capacity", min_value=0.0, value=float(rep.get("capacity") or 0), disabled=locked)
+                        units = ["Select", "L", "mL", "kg", "g", "GB", "TB", "W", "kW", "Ah", "mAh", "pieces", "other"]
+                        current_unit = rep.get("capacity_unit") or "Select"
+                        edit_unit = c.selectbox("Capacity unit", units, index=units.index(current_unit) if current_unit in units else 0, disabled=locked)
+                        edit_desc = st.text_area("Description", rep.get("description") or "", disabled=locked)
+                        edit_about = st.text_area("About this item", rep.get("amazon_about_this_item") or "", disabled=locked)
+                        edit_box = st.text_area("What's in the box", rep.get("whats_in_the_box") or "", disabled=locked)
+                        edit_specs = st.text_area("Specifications JSON", json.dumps(_safe_json(rep.get("specifications_json"), "{}"), indent=2), disabled=locked)
+                        edit_source = st.text_input("Source URL", rep.get("source_url") or "", disabled=locked)
+                        edit_category = st.text_input("Shopify category", rep.get("shopify_category") or "", disabled=locked)
+                        save_content = st.form_submit_button("Save product content", disabled=locked)
+                    if save_content and not locked:
                         try:
-                            _specs_def = json.dumps(json.loads(rep.get("specifications_json") or "{}"), indent=2)
-                        except Exception:
-                            _specs_def = "{}"
-                        ed_specs = st.text_area("Specifications (JSON)", _specs_def,
-                                                height=150, disabled=is_synced,
-                                                help='Must be a JSON object, e.g. {"Capacity": "8 kg", "Colour": "White"}')
-                        ed_src   = st.text_input("Source / Amazon URL", _clean(rep.get("source_url")),
-                                                 disabled=is_synced)
-                        ed_shopcat = st.text_input("Shopify Category (leaf only)",
-                                                 _clean(rep.get("shopify_category")), disabled=is_synced,
-                                                 help="e.g. Washing Machines — resolved to the full Shopify taxonomy on push")
-                        save_c   = st.form_submit_button("Save product content", type="primary",
-                                                         disabled=is_synced)
-
-                    if save_c and not is_synced:
-                        try:
-                            if ed_src.strip() and urlparse(clean_amazon_url(ed_src)).scheme not in ("http","https"):
+                            if not edit_model.strip():
+                                raise ValueError("Model name is required.")
+                            specs = json.loads(edit_specs or "{}")
+                            if not isinstance(specs, dict): raise ValueError("Specifications must be a JSON object.")
+                            if edit_source.strip() and urlparse(clean_amazon_url(edit_source)).scheme not in ("http", "https"):
                                 raise ValueError("Source URL must start with http:// or https://")
-                            try:
-                                specs = json.loads(ed_specs or "{}")
-                            except json.JSONDecodeError as je:
-                                raise ValueError(f"Specifications must be valid JSON — {je}")
-                            if not isinstance(specs, dict):
-                                raise ValueError("Specifications must be a JSON object (use { } with key/value pairs).")
-                            update_product_content(row_ids, {
-                                "model_name": ed_model.strip(),
-                                "capacity": float(ed_cap) if ed_cap else None,
-                                "capacity_unit": ed_unit if ed_unit != "Select" else None,
-                                "description": ed_desc,
-                                "amazon_about_this_item": ed_about,
-                                "whats_in_the_box": ed_witb.strip() or None,
-                                "specifications": specs,
-                                "source_url": clean_amazon_url(ed_src) if ed_src.strip() else None,
-                                "shopify_category": ed_shopcat.strip() or None,
-                            }, user)
-                            st.success(f"Updated content for {len(row_ids)} variant(s) of {sel_pid}.")
-                            rerun()
-                        except Exception as e:
-                            st.error(str(e))
+                            update_product_content([int(r["id"]) for r in full_product], {
+                                "model_name": edit_model.strip(), "capacity": edit_capacity or None,
+                                "capacity_unit": edit_unit if edit_unit != "Select" else None,
+                                "description": edit_desc, "amazon_about_this_item": edit_about,
+                                "whats_in_the_box": edit_box.strip() or None, "specifications": specs,
+                                "source_url": clean_amazon_url(edit_source) if edit_source.strip() else None,
+                                "shopify_category": edit_category.strip() or None}, user)
+                            st.success("Product content saved."); rerun()
+                        except Exception as exc:
+                            st.error(str(exc))
+    else:
+        var_df = pd.DataFrame(page_rows)
+        if "colours_json" in var_df:
+            var_df["colours"] = var_df["colours_json"].apply(lambda v: ", ".join(_safe_json(v, "[]")) if isinstance(_safe_json(v, "[]"), list) else "")
+        var_df["Stock Status"] = var_df["quantity"].apply(lambda q: "Out of Stock" if q == 0 else ("Low Stock" if q <= 3 else "In Stock"))
+        show = [c for c in ["sku", "product_id", "item_name", "model_name", "brand", "grade", "colours", "colour_code",
+            "quantity", "Stock Status", "mrp", "purchase_price", "selling_price", "shopify_status", "created_at"] if c in var_df]
+        original_by_sku = {str(r.get("sku")): r for r in page_rows}
+        edit_rows = var_df[[c for c in ["sku", "product_id", "item_name", "model_name", "brand", "grade", "quantity",
+            "mrp", "purchase_price", "selling_price", "osp", "lot_number", "shopify_status"] if c in var_df]].copy()
+        variant_config = {c: st.column_config.NumberColumn(c, disabled=False) for c in ["quantity", "mrp", "purchase_price", "selling_price", "osp"] if c in edit_rows}
+        for c in edit_rows.columns:
+            if c not in variant_config and c != "lot_number":
+                variant_config[c] = st.column_config.TextColumn(c, disabled=True)
+        edited_variants = st.data_editor(edit_rows, hide_index=True, use_container_width=True,
+            key=f"inv_variants_{page_no}_{hash(str(filters))}_{st.session_state.get('inv_variant_editor_nonce', 0)}",
+            column_config=variant_config)
+        with st.expander("✏️ Edit variant details", expanded=False):
+            _variant_skus = [str(row.get("sku", "")) for row in page_rows]
+            _edit_sku = st.selectbox(
+                "Choose variant",
+                _variant_skus,
+                format_func=lambda sku: f"{sku} · {original_by_sku[sku].get('item_name', '')}",
+                key=f"inv_variant_detail_sku_{page_no}_{hash(str(filters))}",
+            )
+            _selected_variant = original_by_sku[_edit_sku]
+            _grade_rows = _cached_master("grades")
+            _grade_by_id = {int(row["id"]): row for row in _grade_rows}
+            _current_grade_id = _selected_variant.get("grade_id")
+            _grade_options = [None] + sorted(_grade_by_id)
+            if _current_grade_id is not None and int(_current_grade_id) not in _grade_options:
+                _grade_options.append(int(_current_grade_id))
+            _grade_by_id.setdefault(int(_current_grade_id), {"name": _selected_variant.get("grade") or "Inactive grade"}) if _current_grade_id is not None else None
+            _current_colours = _safe_json(_selected_variant.get("colours_json"), "[]")
+            if not isinstance(_current_colours, list):
+                _current_colours = []
+            _colour_rows = _cached_master("colours")
+            _colour_names = sorted({row["name"] for row in _colour_rows} | set(_current_colours), key=str.casefold)
+            with st.form(f"inv_variant_detail_form_{_selected_variant['id']}"):
+                _e1, _e2, _e3 = st.columns(3)
+                _edit_quantity = _e1.number_input(
+                    "Quantity", min_value=0, step=1,
+                    value=int(_selected_variant.get("quantity") or 0))
+                _edit_lot = _e2.text_input("Lot number", value=_selected_variant.get("lot_number") or "")
+                _edit_grade_id = _e3.selectbox(
+                    "Grade *", _grade_options,
+                    index=_grade_options.index(int(_current_grade_id)) if _current_grade_id is not None else 0,
+                    format_func=lambda gid: "Select a grade *" if gid is None else _grade_by_id.get(gid, {}).get("name", "Unknown grade"),
+                    key=f"inv_variant_grade_{_selected_variant['id']}")
+                _edit_colours = st.multiselect(
+                    "Colours *", _colour_names, default=_current_colours,
+                    key=f"inv_variant_colours_{_selected_variant['id']}")
+                st.caption(f"SKU: {_edit_sku} · SKU updates automatically when you save a grade or colour change.")
+                _e4, _e5, _e6, _e7 = st.columns(4)
+                _edit_mrp = _e4.number_input("MRP", min_value=0.0, step=0.01, format="%.2f",
+                    value=float(_selected_variant.get("mrp") or 0))
+                _edit_purchase = _e5.number_input("Purchase price", min_value=0.0, step=0.01, format="%.2f",
+                    value=float(_selected_variant.get("purchase_price") or 0))
+                _edit_selling = _e6.number_input("Selling price", min_value=0.0, step=0.01, format="%.2f",
+                    value=float(_selected_variant.get("selling_price") or 0))
+                _edit_osp = _e7.number_input("OSP", min_value=0.0, step=0.01, format="%.2f",
+                    value=float(_selected_variant.get("osp") or 0))
+                _save_variant = st.form_submit_button("Save variant", type="primary")
+            if _save_variant:
+                try:
+                    if _edit_grade_id is None:
+                        raise ValueError("Grade is required.")
+                    if not _edit_colours:
+                        raise ValueError("Select at least one colour.")
+                    _updated_sku = update_variant_details(int(_selected_variant["id"]), {
+                    "quantity": int(_edit_quantity), "lot_number": _edit_lot.strip() or None,
+                    "mrp": _edit_mrp or None, "purchase_price": _edit_purchase or None,
+                    "selling_price": _edit_selling or None, "osp": _edit_osp or None,
+                    "grade_id": _edit_grade_id, "colour_names": _edit_colours,
+                    }, user)
+                    st.success(f"Saved changes. Current SKU: {_updated_sku}")
+                    rerun()
+                except Exception as _variant_error:
+                    st.error(str(_variant_error))
+        if st.button("Save variant changes", key="inv_save_variants"):
+            changed = 0
+            for _, row in edited_variants.iterrows():
+                original = original_by_sku.get(str(row["sku"]))
+                if not original: continue
+                changes = {}
+                for key in ("quantity", "mrp", "purchase_price", "selling_price", "osp", "lot_number"):
+                    if key not in row: continue
+                    value, old_value = row[key], original.get(key)
+                    if pd.isna(value) and (old_value is None or pd.isna(old_value)): continue
+                    if value != old_value:
+                        value = None if pd.isna(value) else (value.item() if hasattr(value, "item") else value)
+                        changes[key] = value
+                if changes:
+                    update_variant_details(int(original["id"]), changes, user); changed += 1
+            st.session_state["inv_variant_editor_nonce"] = st.session_state.get("inv_variant_editor_nonce", 0) + 1
+            st.success(f"Updated {changed} variant(s).")
+            rerun()
+
+    p1, p2, p3 = st.columns([1, 3, 1])
+    if p1.button("← Previous", disabled=page_no <= 0, key="inv_prev"):
+        st.session_state[page_key] = page_no - 1; rerun()
+    p2.caption(f"Page {page_no + 1} / {total_pages}")
+    if p3.button("Next →", disabled=page_no >= total_pages - 1, key="inv_next"):
+        st.session_state[page_key] = page_no + 1; rerun()
+
+    export_key = (search, category, sub_cat, brand, grade, colour, product_id, created_date, source_url,
+                  product_status if is_products else variant_status, view)
+    if st.session_state.get("inv_export_key") != export_key:
+        st.session_state.pop("inv_export_payloads", None)
+        st.session_state["inv_export_key"] = export_key
+    if st.button("Prepare full filtered exports", key="inv_prepare_exports"):
+        with st.spinner("Preparing exports for the matching records…"):
+            export_records = []
+            if is_products and product_status != "All":
+                page = 0
+                handles, names, ids = [], [], []
+                while True:
+                    products, count, _ = inventory_browser(filters, "products", page, 100, include_all=True)
+                    for row in products:
+                        if row.get("product_handle"): handles.append(row["product_handle"])
+                        else: names.append(row.get("item_name", "")); ids.append(row.get("id"))
+                    page += 1
+                    if page * 100 >= count: break
+                export_records = inventory_for_products(handles, ids, names)
+            else:
+                page = 0
+                while True:
+                    batch, count, _ = inventory_browser(filters, "variants", page, 100, include_all=True)
+                    export_records.extend(batch)
+                    page += 1
+                    if page * 100 >= count: break
+            export_df = pd.DataFrame(export_records)
+            shopify_export = build_shopify_rows(export_records)
+            buf = _io.BytesIO(); export_df.to_excel(buf, index=False, engine="openpyxl")
+            st.session_state["inv_export_payloads"] = {
+                "csv": export_df.to_csv(index=False).encode("utf-8"), "xlsx": buf.getvalue(),
+                "shopify": shopify_export.to_csv(index=False).encode("utf-8")}
+    payloads = st.session_state.get("inv_export_payloads")
+    if payloads:
+        e1, e2, e3 = st.columns(3)
+        e1.download_button("⬇ Full CSV", payloads["csv"], "inventory_export.csv", "text/csv", key="inv_export_csv")
+        e2.download_button("⬇ Full Excel", payloads["xlsx"], "inventory_export.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="inv_export_xlsx")
+        e3.download_button("⬇ Full Shopify CSV", payloads["shopify"], "shopify_import.csv", "text/csv", key="inv_export_shopify")
 
 
 # ── Add Inventory ─────────────────────────────────────────────────────────────
@@ -1340,24 +1160,74 @@ elif page == "Add Inventory":
         return st.session_state.get(f"{key_name}_{fc}", "")
 
     item_name  = _ac_field(ai1, "item_name",  "Item Name *", "e.g. Washing Machine, Air Cooler")
-    model_name = _ac_field(ai2, "model_name", "Model Name",  "e.g. Magic Clean 8kg, MAGCLE80")
+    model_name = _ac_field(ai2, "model_name", "Model Name *", "e.g. Magic Clean 8kg, MAGCLE80")
 
     # Shopify category (leaf) — single mandatory dropdown of last-node names.
     shopify_category, shopify_category_id = "", ""
     if _cached_taxonomy_count() == 0:
         st.warning("Shopify taxonomy isn't synced yet — an admin can sync it in **Manage → Shopify Taxonomy**.")
     else:
-        # Include the current row count in Streamlit's cache key so taxonomy
-        # entries added directly to the local database appear on the next rerun.
-        _names, _name_map = _taxonomy_options(taxonomy_count())
-        _TAX_PLACEHOLDER = "— Select Shopify category * —"
-        _sel = st.selectbox("Shopify Category (last node) *", [_TAX_PLACEHOLDER] + _names,
-                            key=f"shopcat_{fc}",
-                            help="Type to filter. The full taxonomy path is sent to Shopify on push.")
-        if _sel != _TAX_PLACEHOLDER:
-            shopify_category_id, _full = _name_map[_sel]
-            shopify_category = _sel
-            st.caption(f"✅ {_full}")
+        # One autocomplete field; each keystroke queries a bounded result set
+        # from the database and the component displays suggestions underneath.
+        _tax_query_key = f"shopcat_search_{fc}"
+        _tax_selected_key = f"shopcat_selected_{fc}"
+        _tax_results_key = f"shopcat_results_{fc}"
+        _tax_component_key = f"shopcat_ac_{fc}"
+        _tax_latest = st.session_state.get(_tax_component_key)
+        _tax_query = st.session_state.get(_tax_query_key, "")
+        _tax_component_value = (st.session_state.get(_tax_selected_key) or {}).get("label", _tax_query)
+        if isinstance(_tax_latest, dict):
+            _latest_text = str(_tax_latest.get("text", ""))
+            if _tax_latest.get("selected"):
+                _previous_match = st.session_state.get(_tax_results_key, {}).get(_latest_text)
+                if _previous_match:
+                    st.session_state[_tax_selected_key] = _previous_match
+                _tax_component_value = _latest_text
+            else:
+                st.session_state.pop(_tax_selected_key, None)
+                _tax_query = _latest_text
+                _tax_component_value = _latest_text
+                st.session_state[_tax_query_key] = _tax_query
+        _tax_matches = search_taxonomy(_tax_query, limit=50) if len(_tax_query.strip()) >= 2 else []
+        # Suggestions show only the leaf name. If Shopify has duplicate leaf
+        # names, use the shortest full path to choose a stable category ID.
+        _tax_by_label = {}
+        for _tax_row in _tax_matches:
+            _leaf = str(_tax_row["name"])
+            _existing_leaf = _tax_by_label.get(_leaf)
+            if not _existing_leaf or len(_tax_row.get("full_name", "")) < len(_existing_leaf.get("full_name", "")):
+                _tax_by_label[_leaf] = _tax_row
+        _tax_labels = list(_tax_by_label)
+        st.session_state[_tax_results_key] = {
+            label: {"gid": row["gid"], "name": row["name"],
+                    "full_name": row["full_name"], "label": label}
+            for label, row in _tax_by_label.items()
+        }
+        _tax_value = autocomplete_component(
+            label="Search Shopify category *",
+            placeholder="Start typing a category name…",
+            value=_tax_component_value,
+            suggestions=_tax_labels,
+            server_search=True,
+            key=_tax_component_key,
+            default={"text": "", "selected": False},
+        )
+        if isinstance(_tax_value, dict):
+            _new_tax_query = str(_tax_value.get("text", ""))
+            if _tax_value.get("selected"):
+                _chosen = _tax_by_label.get(_new_tax_query)
+                if _chosen:
+                    st.session_state[_tax_selected_key] = {
+                        "gid": _chosen["gid"], "name": _chosen["name"],
+                        "full_name": _chosen["full_name"], "label": _new_tax_query,
+                    }
+            else:
+                st.session_state.pop(_tax_selected_key, None)
+                st.session_state[_tax_query_key] = _new_tax_query
+        _selected_tax = st.session_state.get(_tax_selected_key) or {}
+        if _selected_tax.get("gid"):
+            shopify_category_id = _selected_tax["gid"]
+            shopify_category = _selected_tax["name"]
 
     # ── PRODUCT CLASSIFICATION ────────────────────────────────────────────────
     sec("PRODUCT CLASSIFICATION")
@@ -1374,7 +1244,8 @@ elif page == "Add Inventory":
         sub_cat_name = ac2.selectbox("Sub-category", ["Select"] + [r["name"] for r in sub_cats],
                                      key=f"subcat_{fc}")
     brand_name    = ac3.selectbox("Brand *",      option_labels(brands), key=f"brand_{fc}")
-    capacity      = ac4.number_input("Capacity", min_value=0.0, step=0.1, value=0.0, key=f"cap_{fc}")
+    capacity      = ac4.number_input("Capacity", min_value=0.0, step=0.1, value=None,
+                                     placeholder="0.00", format="%.2f", key=f"cap_{fc}")
     capacity_unit = ac5.selectbox("Capacity Unit",
                                   ["Select","L","mL","kg","g","GB","TB","W","kW","Ah","mAh","pieces","other"],
                                   key=f"unit_{fc}")
@@ -1403,14 +1274,14 @@ elif page == "Add Inventory":
                 rerun()
         va1, va2, va3 = st.columns([1.5, 1.5, 3])
         va1.text_input("LOT No",   placeholder="LOT-001",           key=f"v_lot_{rid}_{fc}")
-        va2.selectbox("Grade",     option_labels(grades),            key=f"v_grade_{rid}_{fc}")
-        va3.multiselect("Colours", [r["name"] for r in colours],     key=f"v_cols_{rid}_{fc}")
+        va2.selectbox("Grade *",   option_labels(grades),            key=f"v_grade_{rid}_{fc}")
+        va3.multiselect("Colours *", [r["name"] for r in colours],  key=f"v_cols_{rid}_{fc}")
         vb1, vb2, vb3, vb4, vb5 = st.columns(5)
         vb1.number_input("Quantity *",   min_value=1,   step=1,   value=1,   key=f"v_qty_{rid}_{fc}")
-        vb2.number_input("MRP (₹)",      min_value=0.0, step=1.0, value=0.0, key=f"v_mrp_{rid}_{fc}")
-        vb3.number_input("Purchase (₹)", min_value=0.0, step=1.0, value=0.0, key=f"v_pur_{rid}_{fc}")
-        vb4.number_input("Selling (₹)",  min_value=0.0, step=1.0, value=0.0, key=f"v_sell_{rid}_{fc}")
-        vb5.number_input("OSP (₹)",      min_value=0.0, step=1.0, value=0.0, key=f"v_osp_{rid}_{fc}")
+        vb2.number_input("MRP (₹)",      min_value=0.0, step=1.0, value=None, placeholder="0.00", format="%.2f", key=f"v_mrp_{rid}_{fc}")
+        vb3.number_input("Purchase (₹)", min_value=0.0, step=1.0, value=None, placeholder="0.00", format="%.2f", key=f"v_pur_{rid}_{fc}")
+        vb4.number_input("Selling (₹)",  min_value=0.0, step=1.0, value=None, placeholder="0.00", format="%.2f", key=f"v_sell_{rid}_{fc}")
+        vb5.number_input("OSP (₹)",      min_value=0.0, step=1.0, value=None, placeholder="0.00", format="%.2f", key=f"v_osp_{rid}_{fc}")
         vc1, vc2 = st.columns(2)
         vc1.text_input("HS Code", placeholder="6-digit (optional)", max_chars=10, key=f"v_hs_{rid}_{fc}")
         vc2.selectbox("Warehouse Location *", ["BS01-Retail", "BS01-WH01", "BS01-WH02"],
@@ -1452,8 +1323,8 @@ elif page == "Add Inventory":
 
     if st.button("🔍  Fetch Amazon details & preview SKU", type="primary",
                  disabled=bool(st.session_state.get("add_preview"))):
-        if not item_name.strip() or category_name == "Select" or brand_name == "Select":
-            st.error("Item name, category and brand are required before fetching.")
+        if not item_name.strip() or not model_name.strip() or category_name == "Select" or brand_name == "Select":
+            st.error("Item name, model name, category and brand are required before fetching.")
         elif not shopify_category.strip():
             st.error("Shopify Category is required (enter the leaf, e.g. 'Washing Machines').")
         elif source_url and urlparse(clean_amazon_url(source_url)).scheme not in ("http","https"):
@@ -1461,6 +1332,10 @@ elif page == "Add Inventory":
         else:
             try:
                 for _idx, _vi in enumerate(_variant_inputs):
+                    if _vi["grade_name"] == "Select":
+                        raise ValueError(f"Variant {_idx + 1}: Grade is required.")
+                    if not _vi["selected_colours"]:
+                        raise ValueError(f"Variant {_idx + 1}: Select at least one colour.")
                     validate_prices(_vi["mrp"], _vi["selling"], _vi["purchase"],
                                     prefix=f"Variant {_idx + 1}: ")
                     _hs = (_vi.get("hs_code") or "").strip()
@@ -1481,14 +1356,14 @@ elif page == "Add Inventory":
                     "Select", "— none configured —", "— select category first —") else None
 
                 all_variants = []
-                for _vi in _variant_inputs:
-                    _g_id = selected_id(grades, _vi["grade_name"]) if _vi["grade_name"] != "Select" else None
-                    _vlist = preview_variants(
-                        item_name.strip(), model_name.strip(),
-                        selected_cat_id, sub_cat_id,
-                        selected_id(brands, brand_name),
-                        _g_id, _vi["selected_colours"], _vi["quantity"], user)
-                    _v = _vlist[0]
+                _batch_inputs = [{
+                    "grade_id": selected_id(grades, vi["grade_name"]) if vi["grade_name"] != "Select" else None,
+                    "selected_colours": vi["selected_colours"], "quantity": vi["quantity"]}
+                    for vi in _variant_inputs]
+                _batch_previews = preview_variants_batch(item_name.strip(), model_name.strip(),
+                    selected_cat_id, sub_cat_id, selected_id(brands, brand_name), _batch_inputs, user)
+                for _vi, _v, _batch in zip(_variant_inputs, _batch_previews, _batch_inputs):
+                    _g_id = _batch["grade_id"]
                     _v["grade_id"]       = _g_id
                     _v["grade_name"]     = _vi["grade_name"] if _vi["grade_name"] != "Select" else "—"
                     _v["mrp"]            = _vi["mrp"] or None
@@ -1623,7 +1498,7 @@ elif page == "Add Inventory":
         _unit_opts    = ["Select","L","mL","kg","g","GB","TB","W","kW","Ah","mAh","pieces","other"]
         _exist_unit   = draft.get("capacity_unit") or "Select"
         review_capacity  = rc1.number_input("Capacity", min_value=0.0, step=0.1,
-                                            value=float(draft.get("capacity") or 0),
+                                            value=draft.get("capacity"), placeholder="0.00", format="%.2f",
                                             key=f"rv_cap_{first_sku}", disabled=product_exists)
         review_cap_unit  = rc2.selectbox("Capacity Unit", _unit_opts,
                                          index=_unit_opts.index(_exist_unit) if _exist_unit in _unit_opts else 0,
@@ -1658,17 +1533,17 @@ elif page == "Add Inventory":
                                        value=int(_v.get("quantity_to_add") or 1),
                                        key=f"rv_qty_{_i}_{first_sku}")
             _p1, _p2, _p3, _p4 = st.columns(4)
-            _rv_mrp  = _p1.number_input("MRP (₹)",      min_value=0.0, step=1.0, format="%.0f",
-                                        value=float(_v.get("mrp") or 0),
+            _rv_mrp  = _p1.number_input("MRP (₹)",      min_value=0.0, step=1.0, format="%.2f",
+                                        value=_v.get("mrp"), placeholder="0.00",
                                         key=f"rv_mrp_{_i}_{first_sku}")
-            _rv_pur  = _p2.number_input("Purchase (₹)", min_value=0.0, step=1.0, format="%.0f",
-                                        value=float(_v.get("purchase_price") or 0),
+            _rv_pur  = _p2.number_input("Purchase (₹)", min_value=0.0, step=1.0, format="%.2f",
+                                        value=_v.get("purchase_price"), placeholder="0.00",
                                         key=f"rv_pur_{_i}_{first_sku}")
-            _rv_sell = _p3.number_input("Selling (₹)",  min_value=0.0, step=1.0, format="%.0f",
-                                        value=float(_v.get("selling_price") or 0),
+            _rv_sell = _p3.number_input("Selling (₹)",  min_value=0.0, step=1.0, format="%.2f",
+                                        value=_v.get("selling_price"), placeholder="0.00",
                                         key=f"rv_sel_{_i}_{first_sku}")
-            _rv_osp  = _p4.number_input("OSP (₹)",      min_value=0.0, step=1.0, format="%.0f",
-                                        value=float(_v.get("osp") or 0),
+            _rv_osp  = _p4.number_input("OSP (₹)",      min_value=0.0, step=1.0, format="%.2f",
+                                        value=_v.get("osp"), placeholder="0.00",
                                         key=f"rv_osp_{_i}_{first_sku}")
             # Existing product → a per-variant photo is only needed for COLOUR variants.
             # Grade-only variants (no colour) reuse the shared product image.
@@ -1788,6 +1663,8 @@ elif page == "Add Inventory":
             try:
                 if not review_item_name.strip():
                     raise ValueError("Item name is required.")
+                if not review_model_name.strip():
+                    raise ValueError("Model name is required.")
                 if review_source_url.strip() and urlparse(clean_amazon_url(review_source_url)).scheme not in ("http","https"):
                     raise ValueError("Source URL must start with http:// or https://")
                 specs = json.loads(specs_text or "{}")
@@ -2087,7 +1964,14 @@ elif page == "Manage Shopify":
         if _status["failed_ids"]:
             update_shopify_status(_status["failed_ids"], "failed")
 
-    inv = list_inventory()
+    _manage_filters = {
+        "search": st.session_state.get("sm_search", ""),
+        "grade": st.session_state.get("sm_grade", "All"),
+        "brand": st.session_state.get("sm_brand", "All"),
+        "status": {"✅ Synced": "synced", "◐ Modified": "modified", "❌ Failed": "failed", "— Not pushed": "not_pushed"}.get(st.session_state.get("sm_status", "All")),
+    }
+    _manage_page = int(st.session_state.get("sm_page", 0))
+    inv, _manage_total = inventory_page(_manage_filters, _manage_page, 50)
     if not inv:
         st.info("No inventory found. Add items via **Add Inventory** first.")
         st.stop()
@@ -2096,13 +1980,14 @@ elif page == "Manage Shopify":
 
     sec("FILTERS")
     fc1, fc2, fc3, fc4 = st.columns(4)
-    search_q = fc1.text_input("Search (SKU / item / brand)", placeholder="Type to filter…", key="sm_search")
-    grade_opts  = ["All"] + sorted(df_all["grade"].dropna().unique().tolist())  if "grade"  in df_all.columns else ["All"]
-    brand_opts  = ["All"] + sorted(df_all["brand"].dropna().unique().tolist())  if "brand"  in df_all.columns else ["All"]
-    status_opts = ["All", "✅ Synced", "❌ Failed", "— Not pushed"]
-    sel_grade  = fc2.selectbox("Grade",           grade_opts,  key="sm_grade")
-    sel_brand  = fc3.selectbox("Brand",           brand_opts,  key="sm_brand")
-    sel_status = fc4.selectbox("Shopify Status",  status_opts, key="sm_status")
+    search_q = fc1.text_input("Search (SKU / item / brand)", placeholder="Starts with…", key="sm_search",
+                              on_change=lambda: st.session_state.update(sm_page=0))
+    grade_opts  = ["All"] + [r["name"] for r in list_master("grades")]
+    brand_opts  = ["All"] + [r["name"] for r in list_master("brands")]
+    status_opts = ["All", "✅ Synced", "◐ Modified", "❌ Failed", "— Not pushed"]
+    sel_grade  = fc2.selectbox("Grade",           grade_opts,  key="sm_grade", on_change=lambda: st.session_state.update(sm_page=0))
+    sel_brand  = fc3.selectbox("Brand",           brand_opts,  key="sm_brand", on_change=lambda: st.session_state.update(sm_page=0))
+    sel_status = fc4.selectbox("Shopify Status",  status_opts, key="sm_status", on_change=lambda: st.session_state.update(sm_page=0))
 
     filtered = df_all.copy()
     if search_q:
@@ -2118,14 +2003,15 @@ elif page == "Manage Shopify":
     if sel_brand != "All":
         filtered = filtered[filtered["brand"] == sel_brand]
     if sel_status != "All":
-        _status_map = {"✅ Synced": "synced", "❌ Failed": "failed", "— Not pushed": None}
+        _status_map = {"✅ Synced": "synced", "◐ Modified": "modified", "❌ Failed": "failed", "— Not pushed": None}
         _sv = _status_map[sel_status]
         if _sv is None:
             filtered = filtered[filtered["shopify_status"].isna() | (filtered["shopify_status"] == "")]
         else:
             filtered = filtered[filtered["shopify_status"] == _sv]
 
-    st.caption(f"{len(filtered)} of {len(df_all)} records")
+    _manage_pages = max(1, (_manage_total + 49) // 50)
+    st.caption(f"Showing {len(filtered)} rows on page {_manage_page + 1} of {_manage_pages} · {_manage_total} matching records. CSV preview and selection are for this page.")
 
     if filtered.empty:
         st.info("No records match the current filters.")
@@ -2134,9 +2020,14 @@ elif page == "Manage Shopify":
     filtered_records = filtered.to_dict(orient="records")
 
     # ── Shopify CSV preview (full format) ─────────────────────────────────────
-    shopify_df = build_shopify_rows(filtered_records)
+    _page_handles = {str(r.get("product_handle") or "").strip() for r in filtered_records if str(r.get("product_handle") or "").strip()}
+    _page_loose = [r for r in filtered_records if not str(r.get("product_handle") or "").strip()]
+    shopify_csv_records = inventory_for_products(
+        _page_handles, [r["id"] for r in _page_loose],
+        [r.get("item_name", "") for r in _page_loose])
+    shopify_df = build_shopify_rows(shopify_csv_records)
 
-    sec("SHOPIFY CSV PREVIEW  ·  exactly as it will import into Shopify")
+    sec("SHOPIFY CSV PREVIEW  ·  complete products represented on this page")
     st.caption(
         f"{len(shopify_df)} rows · {shopify_df['Handle'].nunique()} product(s) · "
         "Product-level fields appear only on first row of each product group — scroll right to see all columns."
@@ -2147,6 +2038,15 @@ elif page == "Manage Shopify":
         hide_index=True,
         height=500,
     )
+    if _manage_pages > 1:
+        mp1, mp2, mp3 = st.columns([1, 3, 1])
+        if mp1.button("← Previous", disabled=_manage_page <= 0, key="sm_prev"):
+            st.session_state["sm_page"] = _manage_page - 1
+            rerun()
+        mp2.caption(f"Page {_manage_page + 1} / {_manage_pages}")
+        if mp3.button("Next →", disabled=_manage_page >= _manage_pages - 1, key="sm_next"):
+            st.session_state["sm_page"] = _manage_page + 1
+            rerun()
 
     # ── Selection ─────────────────────────────────────────────────────────────
     def _status_label(s):
@@ -2223,12 +2123,7 @@ elif page == "Manage Shopify":
                 want_handles.add(h)
             else:
                 loose_ids.add(r["id"])
-        rows = []
-        for r in inv:
-            h = str(r.get("product_handle") or "").strip()
-            if (h and h in want_handles) or (r["id"] in loose_ids):
-                rows.append(dict(r))
-        return rows
+        return inventory_for_products(want_handles, loose_ids)
 
     sec("ACTIONS")
     act1, act2, act3 = st.columns([1.2, 1.5, 1.5])
@@ -2245,6 +2140,6 @@ elif page == "Manage Shopify":
             st.session_state["shopify_manage_push_rows"] = _build_push_rows(selected_df)
             rerun()
     with act3:
-        if st.button("🚀 Push All Filtered", use_container_width=True):
+        if st.button("🚀 Push All on Page", use_container_width=True):
             st.session_state["shopify_manage_push_rows"] = _build_push_rows(edited_sel_df)
             rerun()

@@ -77,20 +77,29 @@ class ShopifyClient:
         self._access_token = token
         self.session.headers.update({"X-Shopify-Access-Token": token})
 
-    def graphql(self, query: str, variables: dict = None, retries: int = 3):
+    def graphql(self, query: str, variables: dict = None, retries: int = 2,
+                timeout: int = 25, max_elapsed: int = 45):
+        deadline = time.monotonic() + max_elapsed
+        operation_deadline = getattr(self, "_operation_deadline", deadline)
+        deadline = min(deadline, operation_deadline)
+        retries = max(1, min(int(retries), 3))
         for attempt in range(retries):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 resp = self.session.post(
                     self.graphql_url,
                     json={"query": query, "variables": variables or {}},
-                    timeout=60,
+                    timeout=max(1, min(timeout, remaining)),
                 )
                 if resp.status_code == 401 and self._client_id and self._client_secret and attempt == 0:
                     self._set_token(generate_access_token(self.store, self._client_id, self._client_secret))
                     continue
                 if resp.status_code == 429 or resp.status_code >= 500:
                     if attempt < retries - 1:
-                        time.sleep(int(resp.headers.get("Retry-After", 2 ** attempt)))
+                        delay = min(5, max(1, int(resp.headers.get("Retry-After", 2 ** attempt))))
+                        time.sleep(min(delay, max(0, deadline - time.monotonic())))
                         continue
                 resp.raise_for_status()
                 body = resp.json()
@@ -100,8 +109,8 @@ class ShopifyClient:
             except requests.RequestException as exc:
                 if attempt == retries - 1:
                     raise ShopifyAPIError(f"HTTP request failed: {exc}") from exc
-                time.sleep(2 ** attempt)
-        raise ShopifyAPIError("Shopify request failed after retries.")
+                time.sleep(min(2 ** attempt, max(0, deadline - time.monotonic())))
+        raise ShopifyAPIError("Shopify request exceeded its 45 second request budget or exhausted retries.")
 
     # ── Lookups ───────────────────────────────────────────────────────────────
 
@@ -123,6 +132,31 @@ class ShopifyClient:
         if len(matches) > 1:
             raise ShopifyAPIError(f"SKU {sku!r} is duplicated in Shopify — resolve manually.")
         return matches[0] if matches else None
+
+    def find_variants_by_skus(self, skus: list) -> dict:
+        """Resolve a set of SKUs in one Shopify search request."""
+        wanted = list(dict.fromkeys(str(s).strip() for s in skus if str(s or "").strip()))
+        if not wanted:
+            return {}
+        query = """
+        query FindVariants($query: String!) {
+          productVariants(first: 250, query: $query) {
+            nodes { id sku product { id title handle } inventoryItem { id } }
+          }
+        }
+        """
+        def quote(s):
+            return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        search = " OR ".join(f"sku:{quote(sku)}" for sku in wanted)
+        data = self.graphql(query, {"query": search})
+        found = {}
+        for variant in data["productVariants"]["nodes"]:
+            sku = variant.get("sku")
+            if sku in wanted:
+                if sku in found:
+                    raise ShopifyAPIError(f"SKU {sku!r} is duplicated in Shopify — resolve manually.")
+                found[sku] = variant
+        return found
 
     def fetch_all_taxonomy(self, leaves_only: bool = True):
         """Paginate Shopify's full Standard Product Taxonomy and return nodes as
@@ -254,8 +288,11 @@ class ShopifyClient:
         target = data["stagedTargets"][0]
         # POST the bytes to the staging bucket (NOT the Shopify API host).
         form = [(p["name"], p["value"]) for p in target["parameters"]]
+        remaining = getattr(self, "_operation_deadline", time.monotonic() + 60) - time.monotonic()
+        if remaining <= 0:
+            raise ShopifyAPIError("Shopify push time budget reached before image upload.")
         resp = requests.post(target["url"], data=form,
-                             files={"file": (filename, file_bytes, mime_type)}, timeout=60)
+                             files={"file": (filename, file_bytes, mime_type)}, timeout=max(1, min(20, remaining)))
         if resp.status_code not in (200, 201, 204):
             raise ShopifyAPIError(f"staged upload POST failed ({resp.status_code}): {resp.text[:200]}")
         return target["resourceUrl"]
@@ -641,14 +678,25 @@ class ShopifyClient:
         # Check if any SKUs already exist (to know if this is create or update)
         existing_skus = set()
         product_id = None
+        lookup_skus = [sku for item in items
+                       for sku in (item.get("sku"), item.get("shopify_previous_sku")) if sku]
+        variants_by_sku = self.find_variants_by_skus(lookup_skus)
+        product_ids = set()
+        for sku, variant in variants_by_sku.items():
+            product_ids.add(variant["product"]["id"])
         for item in items:
             sku = str(item.get("sku") or "").strip()
-            if not sku:
-                continue
-            v = self.find_variant_by_sku(sku)
-            if v:
+            previous_sku = str(item.get("shopify_previous_sku") or "").strip()
+            if sku in variants_by_sku or (previous_sku and previous_sku in variants_by_sku):
+                # A locally regenerated SKU can still refer to an existing
+                # Shopify variant by its previous SKU. Reuse that product and
+                # let productSet apply the new SKU/options instead of creating
+                # a duplicate product.
                 existing_skus.add(sku)
-                product_id = v["product"]["id"]
+        if len(product_ids) > 1:
+            raise ShopifyAPIError("The selected SKUs belong to multiple Shopify products; push each product separately.")
+        if product_ids:
+            product_id = next(iter(product_ids))
 
         def _uniq(seq):
             out = []

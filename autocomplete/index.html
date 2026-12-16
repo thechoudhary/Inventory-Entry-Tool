@@ -133,6 +133,7 @@ body {
   var activeIdx      = -1;
   var dropVisible    = false;
   var lastSent       = null;  // last value posted to Python (dedup blur sends)
+  var serverSearch   = false;
 
   var MIN_CHARS = 2;
   var MAX_SHOW  = 8;
@@ -226,7 +227,7 @@ body {
     sendSelected(val);  // only time we notify Python
   }
 
-  // ── Input events — all filtering is local, no Python round-trips ──────────
+  // ── Input events ──────────────────────────────────────────────────────────
   inp.addEventListener('input', function () {
     var v = inp.value;
     clr.style.display = v ? 'block' : 'none';
@@ -234,6 +235,7 @@ body {
     activeIdx   = -1;
     dropVisible = filtered.length > 0;
     renderDrop();
+    if (serverSearch && v !== lastSent) sendValue(v, false);
   });
 
   inp.addEventListener('keydown', function (e) {
@@ -298,9 +300,10 @@ body {
 
     // Update full suggestion list from Python (happens once on load / after selection)
     var newAll = Array.isArray(args.suggestions) ? args.suggestions : [];
-    if (newAll.length !== allSuggestions.length) {
+    if (JSON.stringify(newAll) !== JSON.stringify(allSuggestions)) {
       allSuggestions = newAll;
     }
+    serverSearch = args.server_search === true;
 
     // Sync value from Python — but never overwrite user's typed text with empty.
     // Python sends value="" until user selects a suggestion; don't wipe what user typed.

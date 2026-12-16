@@ -71,7 +71,7 @@ database = "inventory_app"
 
 Then start the app with `streamlit run app.py` or explicitly select MongoDB with `streamlit run app.py -- --db mongodb`. You can also use `INVENTORY_DB=mongodb`. The app creates its table-named collections on first use. To populate the clean MongoDB database from the MySQL host configured in secrets, first run `venv/bin/python sync_mysql_to_mongodb.py --mongo-database inventory_app`.
 
-The current app uses SQL joins and transactions. MongoDB mode preserves those app operations through a temporary in-memory SQLite working snapshot and writes changed rows back to MongoDB when each operation commits. It reloads the app collections for each operation, so use this for a single Streamlit server and expect more latency as collections grow; it is not designed for multiple concurrent server processes.
+MongoDB mode now uses native MongoDB queries and targeted document updates; it does not copy collections into an in-memory SQLite snapshot. The app creates indexes for the common lookup, sort, and audit paths, and taxonomy choices are searched on demand so the full taxonomy is not loaded into the browser session. MySQL and SQLite continue to use their SQL implementations. MongoDB allocates integer application IDs through an internal `_counters` collection; MongoDB `_id` values remain unchanged.
 
 To copy the old MongoDB database `inventory` into the clean target database configured under `[mongodb].database`, assign fresh sequential integer `id` values, generate new MongoDB `_id` values, and remap inventory/audit references, preview first:
 
